@@ -20,6 +20,32 @@ CORE_PRIVACY_REQUIRED = (
 )
 CORE_PROVIDER_REQUIRED = ("provider_allowed_for_request", "sanitize_provider_api_host")
 CLOUD_HEALTH_TOOL_NAME = "get_oppo_health"
+HEALTH_METRIC_PATTERN = (
+    r"体重|\bweight\b|日照|日晒|sun exposure|sunlight duration|"
+    r"状态值|状态评分|身心状态|mind and body|wellness|"
+    r"活动卡路里|活动热量|active calories|步数|\bsteps\b|"
+    r"步行距离|走路距离|步行路程|walking distance|walk distance|"
+    r"经期|月经|例假|menstrual|predicted period|cycle tracker|\bperiod\b|"
+    r"健康|心率|血氧|睡眠|睡得|睡了|走了|手表|运动|"
+    r"\bheart rate\b|\boxygen\b|\bsleep\b"
+)
+
+
+def _health_query_text(text: str) -> str:
+    """Exclude quoted instructions from the owner's current query.
+
+    Args:
+        text: Batched message text, possibly including quoted or forwarded text.
+
+    Returns:
+        Current text without quoted or forwarded message bodies.
+    """
+    return re.sub(
+        r"<(quoted_message|forward_content)\b[^>]*>.*?</\1\s*>",
+        "\n",
+        text,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
 
 
 class CorePrivacyAPI:
@@ -121,20 +147,7 @@ def health_query_mentions_other_person(text: str) -> bool:
 
 def health_query_mentions_known_metric(text: str) -> bool:
     """Return whether text mentions one of the OPPO health page metrics."""
-    query = text.casefold()
-    return any(
-        re.search(pattern, query, re.IGNORECASE)
-        for pattern in (
-            r"体重|\bweight\b",
-            r"日照|日晒|sun exposure|sunlight duration",
-            r"状态值|状态评分|身心状态|mind and body|wellness",
-            r"活动卡路里|活动热量|active calories",
-            r"步数|\bsteps\b",
-            r"步行距离|走路距离|步行路程|walking distance|walk distance",
-            r"经期|月经|例假|menstrual|predicted period|cycle tracker|\bperiod\b",
-            r"健康|心率|血氧|睡眠|手表|运动|\bheart rate\b|\boxygen\b|\bsleep\b",
-        )
-    )
+    return bool(re.search(HEALTH_METRIC_PATTERN, _health_query_text(text), re.IGNORECASE))
 
 
 def explicit_owner_health_data_query(text: str) -> bool:
@@ -147,22 +160,28 @@ def explicit_owner_health_data_query(text: str) -> bool:
         True only for a health metric query. If third-person language is also
         present, the queried metric must be explicitly tied to the owner.
     """
-    if not health_query_mentions_known_metric(text):
-        return False
-    if not re.search(
-        r"查询|查一下|查下|查看|看一下|看看|调取|读取|获取|告诉我|给我看|数据|记录|报告|统计|"
-        r"多少|多久|几小时|几分钟|几步|几公斤|怎么样|如何|好不好",
-        text,
-        re.IGNORECASE,
-    ):
-        return False
-    if not health_query_mentions_other_person(text):
-        return True
-    return bool(re.search(
-        r"(?:我的|我自己的|本人(?:的)?)\s*(?:昨晚的?|今天的?|最近的?|睡眠|心率|血氧|步数|体重|健康|运动)",
-        text,
-        re.IGNORECASE,
-    ))
+    for clause in re.split(r"[\n。！？!?；;，,]", _health_query_text(text)):
+        if re.search(r"(?:不要|不用|别|无需)\s*(?:帮我|给我)?\s*(?:查|看|读取|获取|调取)", clause):
+            continue
+        if re.search(r"科普|文章|推文|知识|新闻|视频|歌曲|笑话", clause):
+            continue
+        intent = re.search(
+            r"(?:查询|查一下|查下|查看|看一下|看看|想看|调取|读取|获取|告诉我|给我看)"
+            rf".{{0,20}}(?:{HEALTH_METRIC_PATTERN})"
+            rf"|(?:{HEALTH_METRIC_PATTERN}).{{0,12}}"
+            r"(?:多少|多久|几小时|几分钟|几步|几公斤|怎么样|如何|好不好)",
+            clause,
+            re.IGNORECASE,
+        )
+        if intent and (
+            not health_query_mentions_other_person(clause)
+            or re.search(
+                r"(?:我的|我自己的|本人(?:的)?)\s*(?:昨晚的?|今天的?|最近的?|睡眠|心率|血氧|步数|体重|健康|运动|经期)",
+                clause,
+            )
+        ):
+            return True
+    return False
 
 
 def provider_host_is_approved(core_api: Any, configured_host: str) -> bool:
@@ -180,7 +199,10 @@ def provider_host_is_approved(core_api: Any, configured_host: str) -> bool:
 
 def local_fields_for_query(text: str) -> list[str]:
     """Return selected local pages only for an explicit self-directed query."""
-    query = " ".join(text.casefold().split())
+    query = " ".join(
+        clause for clause in re.split(r"[\n。！？!?；;，,]", _health_query_text(text))
+        if explicit_owner_health_data_query(clause)
+    ).casefold()
     rules = (
         ("cycle_calendar", r"经期|月经|例假|menstrual|predicted period|cycle tracker|\bperiod\b"),
         ("weight_history", r"体重|\bweight\b"),
@@ -194,7 +216,7 @@ def local_fields_for_query(text: str) -> list[str]:
     if not fields:
         return []
     refers_to_self = re.search(r"本人|我(?!们)|\b(?:my|mine)\b", query, re.IGNORECASE)
-    if health_query_mentions_other_person(text) or not refers_to_self:
+    if health_query_mentions_other_person(query) or not refers_to_self:
         return []
     if "wellness_home" in fields:
         fields.insert(fields.index("wellness_home") + 1, "wellness_detail")

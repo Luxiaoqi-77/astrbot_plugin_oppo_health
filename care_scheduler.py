@@ -123,6 +123,27 @@ def dispatch_window_skip_reason(
     return None
 
 
+def eligible_inline_contexts(config, state, contexts, now, not_before=None):
+    """Select unsent, due jobs; chat delivery shares scheduler delivery limits."""
+    selected = {}
+    for job_id, context in contexts.items():
+        job = state.get("jobs", {}).get(job_id)
+        if not isinstance(job, dict) or job.get("state") != "pending":
+            continue
+        rule = config.get("rules", {}).get(job.get("rule_id"))
+        if not rule or not rule.get("enabled"):
+            continue
+        if dispatch_window_skip_reason(rule, job, now, not_before) is not None:
+            continue
+        if _daily_cap_reached(state, job["rule_id"], now, rule):
+            continue
+        if _is_duplicate(state, job, rule, now):
+            continue
+        if isinstance(context, str) and context.strip():
+            selected[job_id] = context
+    return selected
+
+
 def _event_key(rule_id: str, stable_event_id: str) -> str:
     return hashlib.sha256(f"{rule_id}\0{stable_event_id}".encode("utf-8")).hexdigest()
 
@@ -175,6 +196,27 @@ def _pause_rule_jobs(state: dict[str, Any], rule_id: str, status: str, reason: s
     for job in state["jobs"].values():
         if job.get("rule_id") == rule_id and job.get("state") in _LIVE_JOB_STATES:
             job.update(state=status, reason=reason)
+
+
+def cancel_predicted_period_jobs(
+    state: dict[str, Any], now: datetime,
+    reason: str = "本周期经期已实际开始，预测预告不再适用",
+) -> dict[str, Any]:
+    """Cancel live forecast-lead jobs once this cycle has really started.
+
+    2026-10-28：主人比 OPPO 预测（10-31）提前 3 天实际来经期。按原设计
+    "来源快照里消失的事件不算取消"，10-29 / 10-30 09:00 仍会发出"预测还有
+    N 天"——语义已经错了。现在只要本机 Calendar 的实际日期簇确认本周期已
+    开始（D1–D3），就把所有还活着的 ``predicted_period_lead`` 任务标成 cancelled。
+    同一轮里 ``facts_from_capture()`` 也不再产本周期预测事实，所以不会被重建。
+    """
+    for job in state["jobs"].values():
+        if job.get("rule_id") != "predicted_period_lead":
+            continue
+        if job.get("state") not in _LIVE_JOB_STATES:
+            continue
+        job.update(state="cancelled", reason=reason, updated_at=now.isoformat())
+    return state
 
 
 def _plan_for_fact(config: dict[str, Any], rule_id: str, fact: dict[str, Any], now: datetime) -> dict[str, Any]:
@@ -361,16 +403,8 @@ def _is_duplicate(
     if job.get("rule_id") == "wellness_low_state":
         return None
     if job.get("rule_id") == "period_late_inquiry":
-        cooldown_seconds = rule["cooldown_days"] * 24 * 60 * 60
-        for attempt in reversed(state["attempts"]):
-            if attempt.get("rule_id") != "period_late_inquiry" or attempt.get("outcome") not in _COUNTED_ATTEMPTS:
-                continue
-            attempted_at = _parse_aware(attempt.get("at"))
-            if attempted_at is None:
-                continue
-            elapsed = (now - attempted_at).total_seconds()
-            if elapsed < cooldown_seconds:
-                return f"处于经期后段询问的 {rule['cooldown_days']} 天冷却期"
+        # Legacy cooldown_days remains readable for config compatibility.
+        # D6–D8 inquiries are independent local days, capped once per day.
         return None
     zone = rule["timezone"]
     local_day = _local_day(now, zone)
@@ -515,11 +549,15 @@ async def dispatch_due_async(
     *,
     persist: Callable[[dict[str, Any]], None] | None = None,
     not_before: datetime | None = None,
+    defer_dispatch: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
     """Async counterpart used by the plugin-owned safe care ingress.
 
     A normal return means only that AstrBot's existing reply handler accepted
     the synthetic private event. It does not assert platform delivery.
+
+    ``defer_dispatch`` 只建任务不发：本人正在聊天时，关怀改成等安静下来再单独发，
+    避免在对话中间突然插一句。
     """
     validated = validate_config(config)
     state = recover_interrupted_attempts(current_state, now)
@@ -527,6 +565,8 @@ async def dispatch_due_async(
     results: list[dict[str, str]] = []
     if persist is not None:
         persist(deepcopy(state))
+    if defer_dispatch:
+        return state, results
 
     due_jobs = sorted(
         (

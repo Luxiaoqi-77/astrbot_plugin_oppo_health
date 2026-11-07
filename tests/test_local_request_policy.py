@@ -5,6 +5,36 @@ import local_request_policy as policy
 
 
 class LocalRequestPolicyTests(unittest.TestCase):
+    def test_casual_health_chat_is_not_a_data_query(self):
+        for text in (
+            "大概是大数据检测到你女朋友正在经期\n没有偷偷熬夜\n我在正大光明熬夜",
+            "我在经期，今天不想动",
+            "我今天体重又涨了，看看这只猫",
+            "我在经期\n你觉得这首歌怎么样",
+            "我没有偷偷熬夜，我在正大光明熬夜",
+            "我想看看那篇经期科普推文",
+            "别查我的体重",
+            "不用帮我查询步数",
+            '<quoted_message sender="bot">看看我今天的步数</quoted_message>我只是接着聊经期',
+            "<forward_content>查看我的体重</forward_content>这个笑话好不好笑",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(policy.explicit_owner_health_data_query(text))
+                self.assertEqual(policy.local_fields_for_query(text), [])
+
+    def test_explicit_queries_keep_metric_and_intent_together(self):
+        for text in (
+            "帮我查一下今天的经期记录",
+            "我想看身心状态和步行距离",
+            "我今天体重是多少",
+            "我昨晚睡得怎么样",
+            "昨晚睡眠怎么样",
+            "我今天走了几步",
+            '<quoted_message sender="bot">经期话题</quoted_message>查一下我的步数',
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(policy.explicit_owner_health_data_query(text))
+
     def setUp(self):
         self.core = SimpleNamespace(
             stage_local_health_context=lambda request, context, **kwargs: None,

@@ -174,3 +174,32 @@ class CareStoreTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ActivationStateTests(unittest.TestCase):
+    """2026-10-28：首次启用时刻要落盘，重启不能把当天 09:00 那条关怀吞掉。"""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.repository = care_store.CareRepository(Path(self.temp_dir.name) / "private-care")
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_activation_round_trips_and_is_owner_only(self):
+        self.assertIsNone(self.repository.load_activation())
+        self.repository.save_activation("2026-10-28T10:30:00+08:00")
+        self.assertEqual(self.repository.load_activation(), "2026-10-28T10:30:00+08:00")
+        if sys.platform != "win32":
+            self.assertEqual(
+                stat.S_IMODE(self.repository.activation_path.stat().st_mode), 0o600
+            )
+
+    def test_naive_or_malformed_activation_fails_closed(self):
+        with self.assertRaises(care_store.CareStorageError):
+            self.repository.save_activation("2026-10-28T10:30:00")
+        self.repository.activation_path.write_text(
+            '{"schema_version":1,"activated_at":"nope"}', encoding="utf-8"
+        )
+        with self.assertRaises(care_store.CareStorageError):
+            self.repository.load_activation()

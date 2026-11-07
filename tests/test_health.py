@@ -108,6 +108,10 @@ class HealthTests(unittest.TestCase):
   self.assertIsNone(due_kind(state,fresh,at(22),at(7)))
  def test_random_bounds_and_quiet_period(self):
   self.assertLess(dt.datetime.fromisoformat(new_activity_due(at(13),chooser=lambda a,b:b)),at(21))
+  # 2026-10-18：到点不晚于 20:30（给“30 分钟内说过话就不发”留一次静默余量）
+  self.assertEqual(dt.datetime.fromisoformat(new_activity_due(at(13),chooser=lambda a,b:b)),at(20,30))
+  self.assertEqual(dt.datetime.fromisoformat(new_activity_due(at(20,15),chooser=lambda a,b:b)),at(20,30))
+  self.assertEqual(dt.datetime.fromisoformat(new_activity_due(at(20,30),chooser=lambda a,b:b)),at(20,45))
   state=dict(date=DAY.isoformat(),activity_due=at(15).isoformat(),sleep_attempted=True)
   self.assertIsNone(due_kind(state,None,at(15),at(7),at(14,45)))
   self.assertEqual(due_kind(state,None,at(15,20),at(7),at(14,45)),'activity')

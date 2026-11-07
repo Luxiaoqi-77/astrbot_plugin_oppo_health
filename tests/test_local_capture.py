@@ -8,6 +8,20 @@ import local_capture
 
 
 class LocalCaptureTests(unittest.TestCase):
+    def test_anr_dialog_stops_before_accessibility_or_navigation(self):
+        for title in ("OPPO Health isn't responding", "OPPO Health isn’t responding", "健康无响应"):
+            payload = {"width": 720, "height": 1280, "observations": [{"text": title}]}
+            completed = local_capture.subprocess.CompletedProcess(
+                [], 0, json.dumps(payload).encode(), b"",
+            )
+            with self.subTest(title=title), \
+                    patch.object(local_capture, "_adb", return_value=b"\x89PNG\r\n\x1a\nimage"), \
+                    patch.object(local_capture.subprocess, "run", return_value=completed), \
+                    patch.object(local_capture, "_accessibility_root_live") as access:
+                with self.assertRaisesRegex(local_capture.CaptureError, "health_app_not_responding"):
+                    local_capture._capture(Path("/unused/vision"))
+                access.assert_not_called()
+
     def test_screenshot_bytes_are_piped_to_vision_without_a_png_file(self):
         payload = {"width": 10, "height": 20, "observations": []}
         completed = local_capture.subprocess.CompletedProcess(
@@ -46,7 +60,8 @@ class LocalCaptureTests(unittest.TestCase):
                 with patch.object(local_capture, "_assert_foreground"):
                     with patch.object(local_capture, "_compile_vision", side_effect=lambda path: path / "vision"):
                         with patch.object(local_capture, "_capture", return_value=screen):
-                            with patch.object(local_capture.tempfile, "TemporaryDirectory", side_effect=make_tempdir):
+                            with patch.object(local_capture.tempfile, "TemporaryDirectory", side_effect=make_tempdir), \
+                                    patch.object(local_capture, "_ensure_health_app"):
                                 result = local_capture.collect(["cycle_calendar"], labels_only=True)
         self.assertEqual(result["labels"], ["Calendar", "Cycle", "Predicted period"])
         self.assertEqual(len(created_dirs), 1)

@@ -5,6 +5,7 @@ reviewed offline. It stores no health values, prompt text, or conversation IDs.
 """
 from __future__ import annotations
 
+import hashlib
 from copy import deepcopy
 from datetime import datetime, timedelta
 from typing import Any
@@ -42,7 +43,7 @@ def prepare_ledger(value: Any, now: datetime) -> dict[str, Any]:
     cutoff = local.date() - timedelta(days=RETENTION_DAYS - 1)
     for day, entry in value["days"].items():
         if (not isinstance(day, str) or len(day) != 10 or not isinstance(entry, dict)
-                or set(entry) != {"target_at", "status", "attempt_count", "sent_count",
+                or set(entry) - {"topic"} != {"target_at", "status", "attempt_count", "sent_count",
                                   "active_attempt_id", "retry_after", "unknown_at",
                                   "reason", "attempts"}):
             raise ValueError("invalid random-activity day entry")
@@ -52,7 +53,8 @@ def prepare_ledger(value: Any, now: datetime) -> dict[str, Any]:
             raise ValueError("invalid random-activity date") from exc
         if parsed_day < cutoff or parsed_day > local.date() + timedelta(days=1):
             continue
-        if (entry["status"] not in {"ready", "in_flight", "failed_not_sent", "unknown", "sent", "suppressed"}
+        if (("topic" in entry and entry["topic"] not in TOPIC_LABELS)
+                or entry["status"] not in {"ready", "in_flight", "failed_not_sent", "unknown", "sent", "suppressed"}
                 or type(entry["attempt_count"]) is not int or not 0 <= entry["attempt_count"] <= MAX_ATTEMPTS
                 or type(entry["sent_count"]) is not int or entry["sent_count"] not in (0, 1)
                 or not isinstance(entry["attempts"], list) or len(entry["attempts"]) > MAX_ATTEMPTS
@@ -266,3 +268,44 @@ def suppress_freshness_failure(
             status="suppressed", retry_after=None, reason=reason[:80],
             unknown_at=None,
         )
+
+
+TOPIC_LABELS = {
+    "steps": "活动和休息（依据当天近似累计步数档位，记录后可能已增加，不凭步数断言久坐或没出门）",
+    "heart_rate": "最近一次心率记录",
+    "blood_oxygen": "最近一次血氧记录",
+}
+
+
+def choose_topic(snapshot, ledger, now):
+    """Prefer a source least recently used; only current validated sources compete.
+
+    Unknown deliveries count conservatively as used. Confirmed failures and
+    suppressions do not. Old ledgers without topic metadata remain readable.
+    """
+    metrics = snapshot.get("metrics", {}) if isinstance(snapshot, dict) else {}
+    available = [name for name in TOPIC_LABELS if isinstance(metrics.get(name), dict)]
+    if not available:
+        return None
+    today = _local(now).date().isoformat()
+    entry = ledger["days"].get(today, {})
+    if entry.get("topic") in available:
+        return entry["topic"]
+    last_used = dict.fromkeys(available, "")
+    for day, row in ledger["days"].items():
+        name = row.get("topic")
+        if day < today and name in last_used and row.get("status") in {"sent", "unknown", "in_flight"}:
+            last_used[name] = max(last_used[name], day)
+    return min(available, key=lambda name: (
+        last_used[name], hashlib.sha256(f"{today}:{name}".encode()).hexdigest()
+    ))
+
+
+def topic_guidance(topic):
+    if topic not in TOPIC_LABELS:
+        return "本轮没有可用的活动、心率或血氧记录，只自然问候，不编造数据。"
+    return (
+        "本轮选定的关怀话题：" + TOPIC_LABELS[topic]
+        + "。只围绕这一项轻轻关心，不转回其他指标；测量记录不等于此刻状态。"
+        "只是在意对方，不为正常记录编造异常或担忧，不诊断、不下结论。"
+    )

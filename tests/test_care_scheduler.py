@@ -141,21 +141,25 @@ class CareSchedulerTests(unittest.TestCase):
         self.assertEqual(len(sender.plans), 1)
         self.assertNotIn("period-event-day-4", repr(state))
 
-    def test_late_period_cooldown_skips_a_later_randomly_selected_day(self):
+    def test_late_period_next_day_ignores_legacy_cooldown_and_remains_idempotent(self):
         config = _enabled_config("period_late_inquiry", cooldown_days=2)
-        first = _period_late_fact("period-event-day-4", 9, 4, "2026-10-09T09:45:00+08:00")
-        second = _period_late_fact("period-event-day-5", 10, 5, "2026-10-10T09:45:00+08:00")
+        first = _period_late_fact("period-event-day-6", 9, 6, "2026-10-09T18:50:00+08:00")
+        second = _period_late_fact("period-event-day-7", 10, 7, "2026-10-10T09:00:00+08:00")
+        first["start_date"] = second["start_date"] = "2026-10-04"
         sender = SyntheticSender()
         state, result = care_scheduler.dispatch_due(
-            config, {"period_late_inquiry": [first]}, {}, _at("2026-10-09T10:00:00"), sender,
+            config, {"period_late_inquiry": [first]}, {}, _at("2026-10-09T18:57:00"), sender,
         )
         self.assertEqual(result[0]["outcome"], "handed_off")
         state, result = care_scheduler.dispatch_due(
-            config, {"period_late_inquiry": [second]}, state, _at("2026-10-10T10:00:00"), sender,
+            config, {"period_late_inquiry": [second]}, state, _at("2026-10-10T09:01:00"), sender,
         )
-        self.assertEqual(result[0]["outcome"], "skipped")
-        self.assertIn("2 天冷却期", result[0]["reason"])
-        self.assertEqual(len(sender.plans), 1)
+        self.assertEqual(result[0]["outcome"], "handed_off")
+        state, result = care_scheduler.dispatch_due(
+            config, {"period_late_inquiry": [second]}, state, _at("2026-10-10T09:16:00"), sender,
+        )
+        self.assertEqual(result, [])
+        self.assertEqual(len(sender.plans), 2)
 
     def test_explicit_period_end_cancels_pending_late_inquiry(self):
         config = _enabled_config("period_late_inquiry")
@@ -542,3 +546,143 @@ class CareSchedulerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CancelPredictedPeriodJobsTests(unittest.TestCase):
+    """2026-10-28：本周期已实际开始时要撤掉旧的「预测还有 N 天」任务。"""
+
+    def _state(self, now):
+        def job(rule_id, expected):
+            return {
+                "event_key": f"k-{rule_id}-{expected}",
+                "rule_id": rule_id,
+                "expected_at": expected,
+                "window_end": expected.replace("T09:00:00", "T21:00:00"),
+                "timezone": "Asia/Shanghai",
+                "state": "pending",
+                "reason": "等待可发送时段",
+                "updated_at": now.isoformat(),
+            }
+
+        return {
+            "schema_version": 1,
+            "jobs": {
+                "a": job("predicted_period_lead", "2026-10-29T09:00:00+08:00"),
+                "b": job("predicted_period_lead", "2026-10-30T09:00:00+08:00"),
+                "c": job("confirmed_period_start", "2026-10-29T09:00:00+08:00"),
+            },
+            "attempts": [],
+        }
+
+    def test_live_forecasts_are_cancelled_and_other_rules_untouched(self):
+        now = _at("2026-10-28T15:00:00")
+        state = care_scheduler.cancel_predicted_period_jobs(self._state(now), now)
+        self.assertEqual(state["jobs"]["a"]["state"], "cancelled")
+        self.assertEqual(state["jobs"]["b"]["state"], "cancelled")
+        self.assertIn("本周期经期已实际开始", state["jobs"]["a"]["reason"])
+        self.assertEqual(state["jobs"]["c"]["state"], "pending")
+
+    def test_terminal_jobs_keep_their_original_outcome(self):
+        now = _at("2026-10-28T15:00:00")
+        state = self._state(now)
+        state["jobs"]["a"]["state"] = "handed_off"
+        state = care_scheduler.cancel_predicted_period_jobs(state, now)
+        self.assertEqual(state["jobs"]["a"]["state"], "handed_off")
+        self.assertEqual(state["jobs"]["b"]["state"], "cancelled")
+
+
+class InlineCareDeduplicationTests(unittest.TestCase):
+    def setUp(self):
+        self.config = _enabled_config('confirmed_period_start')
+        self.now = _at('2026-10-29T09:50:00')
+        self.state = {'schema_version': 1, 'jobs': {'today': {
+            'rule_id': 'confirmed_period_start', 'state': 'pending',
+            'expected_at': '2026-10-29T09:00:00+08:00',
+            'window_end': '2026-10-29T21:00:00+08:00',
+        }}, 'attempts': []}
+
+    def select(self, contexts=None):
+        return care_scheduler.eligible_inline_contexts(
+            self.config, self.state, contexts or {'today': 'synthetic care'}, self.now
+        )
+
+    def test_unsent_due_care_remains_available(self):
+        self.assertEqual(self.select(), {'today': 'synthetic care'})
+
+    def test_repeated_capture_cannot_requeue_delivered_care(self):
+        self.state['jobs']['today']['state'] = 'handed_off'
+        for _ in range(3):
+            self.assertEqual(self.select(), {})
+
+    def test_recheck_after_another_path_delivers(self):
+        pending = self.select()
+        self.state['jobs']['today']['state'] = 'handed_off'
+        self.assertEqual(self.select(pending), {})
+
+    def test_non_pending_states_are_excluded(self):
+        for state in ['dispatching', 'skipped', 'cancelled', 'failed_uncertain',
+                      'paused_source_missing', 'paused_stale', 'failed']:
+            with self.subTest(state=state):
+                self.state['jobs']['today']['state'] = state
+                self.assertEqual(self.select(), {})
+
+    def test_future_expired_and_disabled_care_are_excluded(self):
+        for hour in [8, 21]:
+            with self.subTest(hour=hour):
+                self.now = self.now.replace(hour=hour)
+                self.assertEqual(self.select(), {})
+        self.now = self.now.replace(hour=10)
+        self.config['rules']['confirmed_period_start']['enabled'] = False
+        self.assertEqual(self.select(), {})
+
+    def test_missing_and_mixed_contexts(self):
+        self.assertEqual(self.select({'missing': 'synthetic care'}), {})
+        self.state['jobs']['sent'] = dict(self.state['jobs']['today'], state='handed_off')
+        self.assertEqual(self.select({'sent': 'old care', 'today': 'new care'}),
+                         {'today': 'new care'})
+
+    def test_real_injection_rechecks_delivery_after_awaiting_preflight(self):
+        import ast
+        import datetime as dt
+        from unittest.mock import Mock
+        tree = ast.parse((PLUGIN_ROOT / 'main.py').read_text())
+        method = next(node for node in ast.walk(tree)
+                      if isinstance(node, ast.AsyncFunctionDef)
+                      and node.name == '_inject_scheduled_care_inline')
+        namespace = {
+            'asyncio': asyncio, 'dt': dt, 'TZ': TZ,
+            'DispatchRejected': care_scheduler.DispatchRejected,
+            'CareStorageError': RuntimeError,
+            'eligible_inline_contexts': care_scheduler.eligible_inline_contexts,
+            'remove_cloud_health_tool': lambda _: True,
+            'local_request_allowed': lambda *_: True,
+            'logger': Mock(),
+        }
+        exec(compile(ast.Module(body=[method], type_ignores=[]), 'inline_test', 'exec'), namespace)
+        self.now = dt.datetime.now(TZ)
+        self.state['jobs']['today'].update(
+            expected_at=(self.now - dt.timedelta(minutes=1)).isoformat(),
+            window_end=(self.now + dt.timedelta(hours=1)).isoformat(),
+        )
+        repo = Mock()
+        repo.load_config.return_value = (self.config, 1)
+        repo.load_scheduler_state.return_value = self.state
+        api = Mock()
+
+        async def preflight(_):
+            self.state['jobs']['today']['state'] = 'handed_off'
+            return True
+
+        plugin = types.SimpleNamespace(
+            _care_repository=repo, _activated_at=None,
+            _request_route_preflight=preflight, health_ai_core_api=api,
+            approved_provider_hosts=['approved.example'], umo='synthetic',
+        )
+        event = Mock(unified_msg_origin='synthetic')
+        event.get_extra.return_value = None
+        req = types.SimpleNamespace(resolved_provider_api_host='approved.example', func_tool=[])
+        asyncio.run(namespace['_inject_scheduled_care_inline'](
+            plugin, event, req, {'contexts': {'today': 'synthetic care'}}
+        ))
+        api.stage_local_health_context.assert_not_called()
+        repo.save_scheduler_state.assert_not_called()

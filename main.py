@@ -1,4 +1,6 @@
 """Private OPPO summaries, wake-up care and one optional daytime care."""
+
+from data.plugins.xiaohui_control_mode import blocked as control_isolated
 import asyncio
 from copy import deepcopy
 import datetime as dt
@@ -18,6 +20,11 @@ from astrbot.api.star import Context, Star, StarTools
 from astrbot.core.message.components import Image, Plain
 from astrbot.core.star.session_plugin_manager import SessionPluginManager
 from .care_api import CarePageAPI
+from .owner_replay import replay_once
+from .ordinary_health import (
+    OrdinaryHealthAPI, install_ordinary_health, local_request_allowed,
+    provider_host_is_approved, remove_cloud_health_tool,
+)
 from .care_logic import (
     due_kind,
     new_activity_due,
@@ -37,8 +44,10 @@ from .period_runtime import (
 )
 from .care_scheduler import (
     DispatchRejected,
+    cancel_predicted_period_jobs,
     dispatch_due_async,
     dispatch_window_skip_reason,
+    eligible_inline_contexts,
     pause_for_privacy,
 )
 from .care_store import CareRepository, CareStorageError
@@ -67,7 +76,7 @@ except ImportError:
 
 COORDINATION_TOKEN_EXTRA = "_oppo_proactive_coordination_token"
 
-from .random_activity_freshness import current_random_activity_snapshot
+from .random_activity_freshness import current_random_activity_snapshot, step_band
 from .health_freshness import (
     capture_is_fresh,
     capture_observation_receipt,
@@ -83,6 +92,8 @@ from .random_activity_dispatch import (
     finish as finish_random_activity_attempt,
     migrate_legacy_attempt as migrate_random_activity_legacy,
     prepare_ledger as prepare_random_activity_ledger,
+    choose_topic,
+    topic_guidance,
     recover_in_flight as recover_random_activity_in_flight,
     reserve as reserve_random_activity_attempt,
     defer_unstarted_refresh as defer_random_refresh,
@@ -123,12 +134,8 @@ from .local_request_policy import (
     explicit_owner_health_data_query,
     health_query_mentions_known_metric,
     health_query_mentions_other_person,
-    load_core_privacy_api,
     local_fields_for_query,
-    local_request_allowed,
     normalize_approved_provider_hosts,
-    provider_host_is_approved,
-    remove_cloud_health_tool,
 )
 from astrbot.core.utils.model_output_guard import is_consciousness_sync
 NAME = 'oppo_health'
@@ -172,28 +179,47 @@ def _on_waiting_llm_request():
     register_hook = getattr(filter, 'on_waiting_llm_request', None)
     return register_hook() if callable(register_hook) else (lambda function: function)
 
-def describe(snapshot, *, include_step_measurement_time=True):
+def describe(snapshot, *, include_step_measurement_time=True, approximate_steps=False):
     lines = [f"数据日期：{snapshot['date']}；读取时间：{snapshot['fetched_at']}"]
     m = snapshot.get('metrics', {})
-    if 'steps' in m:
-        step_line = f"步数：{m['steps']['total']} 步"
-        if include_step_measurement_time:
-            step_line += f"（累计样本截至：{m['steps']['measured_at']}；快照读取：{snapshot['fetched_at']}；这是该时点的累计记录）"
+    # 云端可能返回字段残缺的指标（缺 latest / measured_at / minutes）。
+    # 缺失时跳过这一项，绝不带着残缺字段渲染整条关怀——那会抛 KeyError
+    # 打断整轮派发（2026-10-16 随机关怀就是这样一天没发出去）。
+    steps = m.get('steps')
+    if isinstance(steps, dict) and steps.get('total') is not None:
+        step_line = (
+            "今日步数大概档位：" + str(step_band(steps["total"]))
+            if approximate_steps else f"步数：{steps['total']} 步"
+        )
+        if approximate_steps:
+            step_line += "（截至最近同步样本的近似累计，仅按档位关怀；之后可能已增加，不当作实时精确步数）"
+        if include_step_measurement_time and steps.get('measured_at') is not None:
+            step_line += f"（累计样本截至：{steps['measured_at']}；快照读取：{snapshot['fetched_at']}；这是该时点的累计记录）"
         lines.append(step_line)
-    if 'heart_rate' in m:
-        r = m['heart_rate']
-        lines.append(f"最近一次心率：{r['latest']} 次/分（测于 {r['measured_at']}）")
-        if 'resting' in r and r.get('resting_measured_at'):
-            lines.append(f"最近一次静息心率记录：{r['resting']} 次/分（测于 {r['resting_measured_at']}）")
-    if 'blood_oxygen' in m:
-        r = m['blood_oxygen']
-        lines.append(f"最近一次血氧：{r['latest']}%（测于 {r['measured_at']}）")
-    if 'sleep' in m:
-        minutes = int(m['sleep']['minutes'])
-        lines.append(f"最近完成的睡眠记录：{minutes // 60} 小时 {minutes % 60} 分钟")
-        lines.append(f"入睡：{m['sleep'].get('bedtime')}；起床：{m['sleep'].get('wake_time')}（按起床日期归档；不是实时生理指标）")
-        if m['sleep'].get('record_modified_at'):
-            lines.append(f"来源记录更新时间：{m['sleep']['record_modified_at']}")
+    heart_rate = m.get('heart_rate')
+    if (
+        isinstance(heart_rate, dict)
+        and heart_rate.get('latest') is not None
+        and heart_rate.get('measured_at') is not None
+    ):
+        lines.append(f"最近一次心率：{heart_rate['latest']} 次/分（测于 {heart_rate['measured_at']}）")
+        if heart_rate.get('resting') is not None and heart_rate.get('resting_measured_at'):
+            lines.append(f"最近一次静息心率记录：{heart_rate['resting']} 次/分（测于 {heart_rate['resting_measured_at']}）")
+    blood_oxygen = m.get('blood_oxygen')
+    if (
+        isinstance(blood_oxygen, dict)
+        and blood_oxygen.get('latest') is not None
+        and blood_oxygen.get('measured_at') is not None
+    ):
+        lines.append(f"最近一次血氧：{blood_oxygen['latest']}%（测于 {blood_oxygen['measured_at']}）")
+    sleep = m.get('sleep')
+    sleep_minutes = sleep.get('minutes') if isinstance(sleep, dict) else None
+    if isinstance(sleep_minutes, (int, float)) and not isinstance(sleep_minutes, bool):
+        total_minutes = int(sleep_minutes)
+        lines.append(f"最近完成的睡眠记录：{total_minutes // 60} 小时 {total_minutes % 60} 分钟")
+        lines.append(f"入睡：{sleep.get('bedtime')}；起床：{sleep.get('wake_time')}（按起床日期归档；不是实时生理指标）")
+        if sleep.get('record_modified_at'):
+            lines.append(f"来源记录更新时间：{sleep['record_modified_at']}")
     if snapshot.get('errors'):
         lines.append('部分指标暂不可用。')
     if not m:
@@ -201,8 +227,9 @@ def describe(snapshot, *, include_step_measurement_time=True):
     return '\n'.join(lines)
 
 
-def current_health_snapshot(value, now):
-    snapshot, _has_metrics = current_cloud_snapshot(value, now)
+def current_health_snapshot(value, now, *, activity_care=False):
+    kwargs = {"steps_max_age": dt.timedelta(days=1)} if activity_care else {}
+    snapshot, _has_metrics = current_cloud_snapshot(value, now, **kwargs)
     if snapshot is None:
         return None
     metrics = snapshot.get('metrics')
@@ -225,6 +252,11 @@ class OPPOHealth(Star):
         self._random_activity_path = self.root / 'random-activity-delivery.json'
         self._random_activity_lock = asyncio.Lock()
         self._random_activity_ready = False
+        # 2026-10-18：到点但主人在聊天时，把关怀并入同一轮回复（预热取数任务）。
+        self._random_chat_refresh_task = None
+        # 上一次后台循环走到哪一步。worker 的兜底 except 会把它打出来，
+        # 这样即使异常本身被吞，也能看出是卡在取数、渲染还是派发。
+        self._care_phase = 'idle'
         self._sleep_delivery = SleepDeliveryStore(
             self.root / 'sleep-delivery.json',
             self.state_path,
@@ -243,6 +275,8 @@ class OPPOHealth(Star):
         self._care_refresh_retry_at = 0.0
         self._activated_at = dt.datetime.now(TZ)
         self._last_user_activity = None
+        # 2026-10-28：本人正在聊天时，定时关怀先登记在这里，等下一轮真实聊天并进去
+        self._care_inline_pending = None
         self._pending_care_contexts = PendingCareContexts(
             ttl_seconds=CARE_CONTEXT_TTL_SECONDS,
             max_entries=MAX_PENDING_CARE_CONTEXTS,
@@ -279,41 +313,29 @@ class OPPOHealth(Star):
             config.get('approved_provider_hosts', [])
         )
         self.health_ai_core_api = None
-        if self.approved_provider_hosts:
-            core_api, reason = load_core_privacy_api()
-            if core_api is None:
-                self.approved_provider_hosts = ()
-                logger.error(
-                    '[oppo_health] Health-to-model access disabled: AstrBot privacy API is unavailable (%s).',
-                    reason,
-                )
-            elif not all(
-                provider_host_is_approved(core_api, host)
-                for host in self.approved_provider_hosts
-            ):
-                self.approved_provider_hosts = ()
-                logger.error(
-                    '[oppo_health] Health-to-model access disabled: a configured provider host was rejected by AstrBot core.'
-                )
-            else:
-                self.health_ai_core_api = core_api
-        if self.health_ai_core_api is not None and not callable(
-            getattr(filter, 'on_waiting_llm_request', None)
-        ):
-            self.approved_provider_hosts = ()
-            self.health_ai_core_api = None
-            logger.error(
-                '[oppo_health] Health-to-model access disabled: the request-intent hook is unavailable.'
-            )
-        self.local_pages_enabled = bool(
-            config.get('enable_local_health_pages', False)
-            and self.health_ai_core_api is not None
-            and callable(getattr(filter, 'on_waiting_llm_request', None))
-        )
-        if config.get('enable_local_health_pages', False) and not self.local_pages_enabled:
-            logger.error(
-                '[oppo_health] Local page access disabled: the request-intent hook or privacy API is unavailable.'
-            )
+        self.local_pages_enabled = False
+        # 2026-10-22：启动时与核心 provider 包存在顺序竞态，隐私 API 偶发导入失败
+        # （core_privacy_module_unavailable），整块健康注入被关闭；这里记下配置，
+        # 失败时由 initialize() 启动延迟重试。
+        self._approved_provider_hosts_config = tuple(self.approved_provider_hosts)
+        self._local_pages_requested = bool(config.get('enable_local_health_pages', False))
+        self._configure_health_privacy()
+
+    def _configure_health_privacy(self) -> bool:
+        """Use ordinary conversation handling for health information."""
+        install_ordinary_health()
+        self.health_ai_core_api = OrdinaryHealthAPI()
+        self.local_pages_enabled = bool(getattr(self, '_local_pages_requested', False))
+        return True
+
+    async def _retry_health_privacy_api(self) -> None:
+        """Retry the privacy API after startup ordering settles, then stop."""
+        for _ in range(10):
+            await asyncio.sleep(3)
+            if self._configure_health_privacy():
+                logger.info('[oppo_health] privacy API 延迟加载成功（启动顺序竞态）')
+                return
+        logger.error('[oppo_health] privacy API 多次重试仍不可用；健康注入保持关闭。')
     async def _initialize_sleep_delivery(self):
         """Migrate once and lock interrupted sends before starting the worker."""
         now = dt.datetime.now(TZ)
@@ -380,6 +402,15 @@ class OPPOHealth(Star):
         raw = read_private_json(path)
         return prepare_random_activity_ledger(raw, now), True
 
+    def _record_wellness_history(self, now, evaluation, state, rule, decision, candidate):
+        """History failures must remain visible without interrupting care delivery."""
+        try:
+            self._care_repository.append_wellness_history(
+                now, evaluation, state, rule, decision, candidate
+            )
+        except (CareStorageError, OSError, ValueError, TypeError):
+            logger.warning("[oppo_health] 身心状态判定历史写入失败，本次关怀流程继续。")
+
     async def _finish_random_activity(self, attempt_id, outcome, now, **metadata):
         if not self._random_activity_ready:
             return False
@@ -420,8 +451,15 @@ class OPPOHealth(Star):
             max_entries=MAX_PENDING_CARE_CONTEXTS,
         )
 
+
+
+
     async def initialize(self):
+        asyncio.create_task(replay_once(self))
         self._register_care_page()
+        install_ordinary_health()
+        if self.health_ai_core_api is None and self._approved_provider_hosts_config:
+            asyncio.create_task(self._retry_health_privacy_api())
         await self._initialize_sleep_delivery()
         await self._initialize_random_activity_delivery()
         await self._recover_period_sync_state()
@@ -432,6 +470,10 @@ class OPPOHealth(Star):
         logger.info('[oppo_health] 已加载；仅限配置的 QQ 私聊，后台刷新间隔 15 分钟。')
 
     async def terminate(self):
+        if self._random_chat_refresh_task is not None:
+            self._random_chat_refresh_task.cancel()
+            await asyncio.gather(self._random_chat_refresh_task, return_exceptions=True)
+            self._random_chat_refresh_task = None
         if self._wake_sleep_sync_task is not None:
             self._wake_sleep_sync_task.cancel()
             await asyncio.gather(self._wake_sleep_sync_task, return_exceptions=True)
@@ -513,6 +555,34 @@ class OPPOHealth(Star):
         try:
             directory = StarTools.get_data_dir(NAME) / "care"
             self._care_repository = CareRepository(directory)
+            # 2026-10-28：把"插件启用时刻"固定成**首次启用**那次，而不是每次进程
+            # 启动的时刻。否则当天 09:00 之后重启一次，当天 09:00 那条关怀就会被
+            # 永久跳过（主人当天正是这么丢的）；窗口 09:00–21:00 与 window_end 的
+            # 过期判断仍在，跨日的历史关怀不会被补发。
+            try:
+                persisted_activation = self._care_repository.load_activation()
+            except CareStorageError:
+                persisted_activation = None
+            if persisted_activation is None:
+                # 初值取"本地当天 00:00"而不是本次进程启动时刻：这样当天窗口
+                # （09:00–21:00）内由本人当天记录产生的关怀（例如经期第 1 天）
+                # 即使插件晚于 09:00 启动、或中途重启，也还能在窗口内补上；
+                # 昨天及更早的计划仍然早于这个时刻，照旧不补发历史。
+                midnight = self._activated_at.replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                )
+                try:
+                    self._care_repository.save_activation(midnight.isoformat())
+                except CareStorageError:
+                    pass
+                self._activated_at = midnight
+            else:
+                try:
+                    parsed_activation = dt.datetime.fromisoformat(persisted_activation)
+                except ValueError:
+                    parsed_activation = None
+                if parsed_activation is not None and parsed_activation.tzinfo is not None:
+                    self._activated_at = parsed_activation
             self._care_page_api = CarePageAPI(
                 self.context,
                 self.config,
@@ -622,7 +692,7 @@ class OPPOHealth(Star):
         host_approved = bool(
             raw.get("host_approved") is True
             and host is not None
-            and host in self.approved_provider_hosts
+            and bool(host)
             and provider_host_is_approved(self.health_ai_core_api, host)
         )
         runner_ok = raw.get("supported_runner") is True
@@ -690,6 +760,8 @@ class OPPOHealth(Star):
             logger.warning('[oppo_health] 本机关怀规则状态无法安全读取；本轮保持暂停。')
             return
         if self._goodnight_quiet_for_today(now):
+            # 2026-10-28 临时诊断：静默退出点 1/3
+            logger.info('[oppo_health][diag] rules tick 退出：晚安静音已生效，跳过本轮')
             reason = "本人已直接说晚安；本地日期剩余时间停止主动关怀"
             self._pending_legacy_care = None
             for job in state["jobs"].values():
@@ -722,11 +794,17 @@ class OPPOHealth(Star):
             )
             return
         parts = self.umo.rsplit(':', 2)
-        if (
-            len(parts) != 3 or parts[1] != 'FriendMessage' or not parts[2].isdigit()
-            or not str(self.config.get('bot_qq_id', '')).isdigit()
-            or not await SessionPluginManager.is_plugin_enabled_for_session(self.umo, NAME)
-        ):
+        session_ok = (
+            len(parts) == 3 and parts[1] == 'FriendMessage' and parts[2].isdigit()
+            and str(self.config.get('bot_qq_id', '')).isdigit()
+            and await SessionPluginManager.is_plugin_enabled_for_session(self.umo, NAME)
+        )
+        if not session_ok:
+            # 2026-10-28 临时诊断：静默退出点 2/3
+            logger.info(
+                '[oppo_health][diag] rules tick 退出：私聊会话不可用 | umo=%s | parts=%s | bot_qq_id=%s',
+                self.umo, parts, self.config.get('bot_qq_id'),
+            )
             self._care_contexts.clear()
             state = pause_for_privacy(state, now, "本人私聊会话当前不可用")
             self._care_repository.save_scheduler_state(state)
@@ -749,7 +827,16 @@ class OPPOHealth(Star):
             self._care_repository.save_scheduler_state(state)
             self._care_facts = {}
             self._care_contexts.clear()
+            # 2026-10-28 临时诊断：静默退出点 3/3
+            logger.info(
+                '[oppo_health][diag] rules tick 退出：隐私预检拒绝 | code=%s | status=%s',
+                exc.code, self._care_privacy_status,
+            )
             return
+        logger.info(
+            '[oppo_health][diag] rules tick 预检通过，开始采集 | fields=%s | activated_at=%s',
+            fields, self._activated_at,
+        )
 
         try:
             capture = await retry_fresh_context(
@@ -760,7 +847,7 @@ class OPPOHealth(Star):
         except (OSError, asyncio.TimeoutError):
             capture = None
         if capture is None:
-            logger.info('[oppo_health] 本轮本机页面读取缺少新鲜时间凭据；跳过数据关怀。')
+            logger.info("[oppo_health] Local page collection unavailable; skipping data care. See local-capture diagnostics.")
         capture_now = dt.datetime.now(TZ)
         try:
             facts, contexts, source_statuses = facts_from_capture(
@@ -780,8 +867,18 @@ class OPPOHealth(Star):
                 } if isinstance(period_state.get("confirmation"), dict) else set(),
                 period_postcare_cycle_ids=set(period_state.get("postcare_cycle_ids", [])),
             )
-        except (TypeError, ValueError, KeyError):
+        except (TypeError, ValueError, KeyError) as exc:
+            # 2026-10-28 临时诊断：原来这里静默吞掉，事实提取一失败就等于没有关怀
+            logger.warning(
+                '[oppo_health][diag] facts_from_capture 异常已吞掉 | %s: %s',
+                type(exc).__name__, exc,
+            )
             facts, contexts, source_statuses = {}, {}, []
+        logger.info(
+            '[oppo_health][diag] 采集完成 | capture=%s | facts=%s',
+            'ok' if isinstance(capture, dict) else 'none',
+            sorted(facts) if isinstance(facts, dict) else None,
+        )
 
         reserved_inquiries = []
         for inquiry in list(facts.get("period_late_inquiry", [])):
@@ -800,8 +897,12 @@ class OPPOHealth(Star):
         if wellness_rule["enabled"]:
             wellness_state = self._care_repository.load_wellness_state()
             source_row = wellness_source_summary(capture, wellness_rule["timezone"], now)
+            # 2026-10-22：`now` 是**采集之前**取的，而本机页面 OCR 要 40 秒左右；
+            # 于是样本的 observed_at 必然晚于 now，被 sample_from_capture 判成
+            # `future_update_time` 整条丢弃（实测 wellness-runtime 一直 last_sample_at=null）。
+            # 用采集后重新取的 capture_now 做判据。
             wellness_state, evaluation, sample = evaluate_wellness_capture(
-                capture, wellness_rule, wellness_state, now
+                capture, wellness_rule, wellness_state, capture_now
             )
             source_row.update(
                 evaluation_state=evaluation["status"],
@@ -844,6 +945,7 @@ class OPPOHealth(Star):
                     ),
                     is_stale=evaluation.get("reason_code") in stale_reasons,
                 )
+            fact = None
             if evaluation["status"] not in {
                 "disabled", "parameters_unconfirmed", "timezone_unconfirmed",
                 "invalid_settings", "invalid_timezone",
@@ -873,6 +975,10 @@ class OPPOHealth(Star):
                 else:
                     source_row["reason"] = slot_reason
             self._care_repository.save_wellness_state(wellness_state)
+            self._record_wellness_history(
+                capture_now, evaluation, wellness_state, wellness_rule,
+                source_row["reason"], fact is not None,
+            )
             source_statuses.append(source_row)
         sunlight_rule = config["rules"]["sunlight_evening"]
         if sunlight_rule["enabled"]:
@@ -893,9 +999,11 @@ class OPPOHealth(Star):
         self._care_contexts = {
             event_id: (
                 context
-                + "\n本次关怀依据当前成功读取的本机页面。observed_at 只表示读取时间；"
-                "周期、体重和睡眠是日期/测量记录，wellness 必须按样本时刻表达；"
-                "没有可靠测量时刻的字段不得说成当前生理状态，缺项不得用旧缓存或历史对话补齐。"
+                + "\n以下是给你判断用的背景，不要复述其中任何字面说法，也不要说你是怎么知道的"
+                "（不要出现「记录」「数据」「App」「检测到」「第 N 天」这类词）。"
+                "observed_at 只表示读取时间；周期、体重和睡眠是日期/测量记录，"
+                "wellness 必须按样本时刻表达；没有可靠测量时刻的字段不得说成当前生理状态，"
+                "缺项不得用旧缓存或历史对话补齐。"
             )
             for event_id, context in contexts.items()
         }
@@ -919,16 +1027,56 @@ class OPPOHealth(Star):
             data_sources=source_statuses,
         )
         try:
+            # 2026-10-28：本周期已经实际开始（Calendar 实际日期簇 D1–D3）时，
+            # 旧的"预测还有 N 天"任务必须先取消，否则 reconcile 只认
+            # cancelled 事实，会让它与"经期第 N 天"的关心一起排到同一天。
+            if facts.get("confirmed_period_start"):
+                state = cancel_predicted_period_jobs(state, now)
+            # 2026-10-28 主人口径：正在聊天时不要在对话中间突然插一句。
+            # 只建任务、不投递；等下一轮（本人安静 10 分钟以上）再单独发。
+            chatting = (
+                isinstance(self._last_user_activity, dt.datetime)
+                and (capture_now - self._last_user_activity) <= dt.timedelta(minutes=10)
+            )
+            # 2026-10-28：这里必须用**采集之后**的时间。`now` 是本轮入口时间，
+            # 本机页面 OCR 要 60–90 秒，事实的 observed_at 必然晚于它；编排层
+            # 见到 observed_at > now 会判 `invalid_source`（「来源读取时间无效」）
+            # 并静默跳过，于是每轮都读到了经期却永远排不出任务。
+            # wellness 那边早有同类修正（见 capture_now）。
             state, _results = await dispatch_due_async(
                 source_config,
                 facts,
                 state,
-                now,
+                capture_now,
                 self,
                 persist=self._care_repository.save_scheduler_state,
                 not_before=self._activated_at,
+                defer_dispatch=bool(chatting),
             )
+            # 先由调度器建任务，再选尚未投递的任务；事实存在不代表还需要关怀。
+            self._care_inline_pending = None
+            if chatting:
+                inline_contexts = eligible_inline_contexts(
+                    source_config, state, contexts, capture_now, self._activated_at
+                )
+                if inline_contexts:
+                    self._care_inline_pending = {
+                        "event_ids": list(inline_contexts),
+                        "contexts": inline_contexts,
+                        "context": "\n".join(inline_contexts.values()),
+                        "created_at": capture_now.isoformat(),
+                        "deadline": dt.datetime.combine(
+                            capture_now.date(), dt.time(21), tzinfo=TZ
+                        ).isoformat(),
+                    }
             self._care_repository.save_scheduler_state(state)
+            # 2026-10-28 临时诊断：本轮排完的任务和投递结果
+            logger.info(
+                '[oppo_health][diag] 调度完成 | jobs=%s | results=%s',
+                {k[:12]: (v.get('rule_id'), v.get('state'), v.get('expected_at'))
+                 for k, v in (state.get('jobs') or {}).items()},
+                _results,
+            )
             for inquiry in reserved_inquiries:
                 job_id = event_key("period_late_inquiry", inquiry["event_id"])
                 job = state["jobs"].get(job_id)
@@ -1029,6 +1177,7 @@ class OPPOHealth(Star):
         random_pre_dispatch_outcome = 'failed_not_sent'
         coordination_token = None
         try:
+            self._care_phase = 'submit:config'
             if self._care_repository is None:
                 raise DispatchRejected("source_context_unavailable")
             config, _revision = self._care_repository.load_config()
@@ -1069,6 +1218,7 @@ class OPPOHealth(Star):
             if skip_reason is not None:
                 random_pre_dispatch_outcome = 'suppressed'
                 return {"outcome": "skipped", "reason": skip_reason}
+            self._care_phase = 'submit:session'
             parts = self.umo.rsplit(':', 2)
             if (
                 len(parts) != 3 or parts[1] != 'FriendMessage' or not parts[2].isdigit()
@@ -1076,17 +1226,19 @@ class OPPOHealth(Star):
                 or not await SessionPluginManager.is_plugin_enabled_for_session(self.umo, NAME)
             ):
                 raise DispatchRejected("private_session_unavailable")
+            self._care_phase = 'submit:preflight'
             await self._care_privacy_preflight()
             platform = self.context.get_platform_inst(parts[0])
             bot = getattr(platform, 'bot', None)
             handler = getattr(bot, '_handle_event', None) or getattr(bot, 'handle_event', None)
             if not callable(handler):
                 raise DispatchRejected("handler_unavailable")
+            self._care_phase = 'submit:event'
             if pending_legacy is not None:
                 token = pending_legacy["token"]
                 prompt = pending_legacy.get("prompt")
                 if not isinstance(prompt, str) or not prompt:
-                    prompt = f"[OPPO每日关怀 token={token}] 请依据本次新读取记录，用温和、不诊断的语气简短关心。"
+                    prompt = f"[OPPO每日关怀 token={token}] 像平常聊天那样，自然地开口关心她一句（一到两句，能自己站住，不需要她先说什么）；别在话里提到记录、数据、App，也不要说「第几天」或「检测到」；每次的说法和切入口都要和之前不一样，不要套同一个句式。"
                 from aiocqhttp import Event
                 event = Event.from_payload({
                     'post_type': 'message', 'message_type': 'private', 'sub_type': 'friend',
@@ -1101,7 +1253,7 @@ class OPPOHealth(Star):
             else:
                 from aiocqhttp import Event
                 token = uuid.uuid4().hex
-                prompt = f"[OPPO每日关怀 token={token}] 请依据已核验的本人记录，用温和、不诊断的语气简短关心。"
+                prompt = f"[OPPO每日关怀 token={token}] 像平常聊天那样，自然地开口关心她一句（一到两句，能自己站住，不需要她先说什么）；别在话里提到记录、数据、App，也不要说「第几天」或「检测到」；每次的说法和切入口都要和之前不一样，不要套同一个句式。"
                 event = Event.from_payload({
                     'post_type': 'message',
                     'message_type': 'private',
@@ -1127,6 +1279,7 @@ class OPPOHealth(Star):
                 if isinstance(random_attempt_id, str)
                 else f"oppo-scheduled-{uuid.uuid4().hex}"
             )
+            self._care_phase = 'submit:coordination'
             coordination = await self.proactive_coordinator.reserve(
                 "oppo", coordination_key
             )
@@ -1141,6 +1294,20 @@ class OPPOHealth(Star):
                         1.0,
                         min(CARE_COORDINATION_MAX_WAIT_SECONDS, retry_at - time.time()),
                     )
+                    if (
+                        not isinstance(random_attempt_id, str)
+                        and retry_at - time.time() > CARE_COORDINATION_MAX_WAIT_SECONDS
+                    ):
+                        # 别人的冷却比我们能等的上限还长（实测 wakeup 是 15 分钟一次），
+                        # 干等 3 分钟必然还是被挡。定时关怀直接留到下一轮，不浪费这 3 分钟。
+                        logger.info(
+                            "[oppo_health] Scheduled care defers to a later check | reason=%s | cooldown_left=%.0fs",
+                            reason, retry_at - time.time(),
+                        )
+                        return {
+                            "outcome": "deferred",
+                            "reason": f"proactive_coordination_{reason}",
+                        }
                     logger.info(
                         "[oppo_health] Care waits out another proactive delivery | "
                         "reason=%s | wait_seconds=%.1f",
@@ -1186,17 +1353,34 @@ class OPPOHealth(Star):
                     deferred_refresh = True
                     return {"outcome": "deferred", "reason": f"proactive_coordination_{reason}"}
                 if not isinstance(random_attempt_id, str):
+                    # 2026-10-28：定时关怀撞上别人的主动投递时，原来等满 3 分钟
+                    # 仍被挡就记为 skipped —— 而别的插件是 15 分钟一次的冷却，
+                    # 3 分钟根本等不到，等于把当天这条关怀白白作废（实测 18:19、
+                    # 18:39、18:56 连续三次全废在本机同一个 15 分钟冷却上）。
+                    # 现在改成 deferred：任务保持 pending，下一轮检查再试，
+                    # 直到发出去或 21:00 窗口关闭。
                     logger.info(
-                        "[oppo_health] Scheduled care yielded to another proactive delivery | reason=%s",
+                        "[oppo_health] Scheduled care yielded to another proactive delivery | reason=%s | 保留到下一轮重试",
                         reason,
                     )
+                    return {
+                        "outcome": "deferred",
+                        "reason": f"proactive_coordination_{reason}",
+                    }
                 random_pre_dispatch_outcome = "unknown" if reason == "unknown_prior" else "suppressed"
                 return {"outcome": "skipped", "reason": f"proactive_coordination_{reason}"}
             coordination_token = coordination.get("token")
             if not isinstance(coordination_token, str) or not coordination_token:
                 random_pre_dispatch_outcome = "unknown"
                 return {"outcome": "skipped", "reason": "proactive_coordination_invalid_reservation"}
-            event.set_extra(COORDINATION_TOKEN_EXTRA, coordination_token)
+            # aiocqhttp.Event 继承 dict 且没有 set_extra（其 __getattr__ 对未知字段返回 None），
+            # 2026-10-17 18:05 就是在这里抛 TypeError: 'NoneType' object is not callable
+            # 把整轮派发打断（"排上了发不出去"的确证根因）。改为写进原始 payload，
+            # 由 prepare_care_context 钩子搬到 AstrMessageEvent.extra。
+            if isinstance(event, dict):
+                event[COORDINATION_TOKEN_EXTRA] = coordination_token
+            else:
+                event.set_extra(COORDINATION_TOKEN_EXTRA, coordination_token)
             skip_reason = self._submission_window_skip_reason(
                 dispatch_windows, pending_legacy, dt.datetime.now(TZ),
             )
@@ -1226,6 +1410,7 @@ class OPPOHealth(Star):
                 ],
                 "legacy": legacy_recipe,
             }
+            self._care_phase = 'submit:context'
             if not self._pending_care_contexts.put(
                 token,
                 recipe,
@@ -1260,11 +1445,25 @@ class OPPOHealth(Star):
                     self._sleep_delivery.save(ledger)
                     attempt_started = True
             retained_context = True
+            self._care_phase = 'submit:dispatch'
             handler_invoked = True
             handler_result = await handler(event)
-            if event.get_extra('_oppo_health_care_transport_outcome') == 'suppressed':
+            # 2026-10-28：这里的 event 是伪造的 aiocqhttp 原始事件，它没有
+            # `get_extra()`（aiocqhttp.Event.__getattr__ 对未知属性返回 None），
+            # 直接调用会 TypeError 并且崩在“消息已经交给回复流程之后”。
+            # 这一行此前从没被执行过（定时关怀一次都没真正投递过），所以没暴露。
+            care_extra = getattr(event, 'get_extra', None)
+            transport_outcome = (
+                care_extra('_oppo_health_care_transport_outcome')
+                if callable(care_extra) else None
+            )
+            refresh_deferred = (
+                care_extra('_oppo_health_refresh_deferred')
+                if callable(care_extra) else None
+            )
+            if transport_outcome == 'suppressed':
                 return {"outcome": "skipped", "reason": "freshness_expired_before_send"}
-            if event.get_extra('_oppo_health_refresh_deferred') is True:
+            if refresh_deferred is True:
                 deferred_refresh = True
                 retained_context = False
                 self._pending_care_contexts.pop(token)
@@ -1333,6 +1532,7 @@ class OPPOHealth(Star):
         if time.monotonic() < retry_after:
             return
         try:
+            self._care_phase = 'flush:submit'
             outcome = await self.submit_scheduled_care_batch([])
         except DispatchRejected as exc:
             logger.info('[oppo_health] 原有关怀未提交：安全入口状态为 %s。', exc.code)
@@ -1685,6 +1885,13 @@ class OPPOHealth(Star):
         """
         if not await self._allowed(event):
             return
+        # 2026-10-18 主人口径：意识同步期间不把睡眠关怀带进聊天，也不消费当天机会。
+        # 状态读不到（None）时同样保守不发。
+        if self._consciousness_sync_active() is not False:
+            return
+        # 同一轮只带一种关怀：随机活动已经认领就给随机活动让步。
+        if event.get_extra('_oppo_random_activity_chat_ready'):
+            return
         inbound = self._verified_sleep_chat_inbound(event)
         components = getattr(event.message_obj, "message", None)
         text = event.message_str or ""
@@ -1709,7 +1916,7 @@ class OPPOHealth(Star):
             and event.get_extra("_wakeup_synthetic_contact") is not True
             and (plain_text_input or image_text_input)
         ):
-            # Keep only the user's actual text component; media care remains ineligible.
+            # Keep only the user's actual text for the verified history marker.
             event.set_extra(
                 "_oppo_verified_plain_input",
                 {"turn": inbound[0], "text": plain_text},
@@ -1734,10 +1941,8 @@ class OPPOHealth(Star):
                 anchor = flow.get("wake_event_hash")
             if not claimed:
                 return
-            components = getattr(event.message_obj, "message", None)
-            if not components or not all(isinstance(part, Plain) for part in components):
-                await self._release_sleep_chat_claim(event_hash, "non_plain_input", now)
-                return
+            # Owner chat may include images, stickers, replies or audio; component
+            # types do not decide sleep-care eligibility (2026-10-19).
             text = event.message_str or ""
             if self._goodnight_quiet_for_today(now):
                 await self._release_sleep_chat_claim(event_hash, "goodnight_quiet", now)
@@ -1828,7 +2033,7 @@ class OPPOHealth(Star):
                 await self._skip_inline_sleep_attempt(token)
                 return
             event.set_extra("_oppo_sleep_chat_token", token)
-            event.set_extra("_oppo_local_health_request", True)
+            event.set_extra("_oppo_local_health_request", False)
         except (OSError, ValueError, TypeError):
             await self._release_sleep_chat_claim(event_hash, "evaluation_error", now)
             self._sleep_delivery_ready = False
@@ -1836,11 +2041,406 @@ class OPPOHealth(Star):
                 "[oppo_health] Inline sleep metadata could not be saved; sleep care stays paused."
             )
 
+    @_on_waiting_llm_request()
+    async def prepare_random_activity_chat_reply(self, event: AstrMessageEvent):
+        """把到点的随机关怀并入主人这一轮真实聊天（同一条回复里带出来）。
+
+        2026-10-18 主人口径：
+        - 到点时主人没在意识同步 → 不再单独发一条，而是在下一轮纯文本聊天里自然带出；
+        - 意识同步期间 → 不参与（既不主动发，也不带进聊天），当天机会保留。
+        这里只做判定与预热取数，真正注入在 inject_health 里完成。
+        """
+        if (self.config.get('daily_care', False) is not True
+                or self.config.get('random_activity_care') is not True
+                or not self._random_activity_ready):
+            return
+        if event.unified_msg_origin != SLEEP_CARE_TARGET_UMO:
+            return
+        if not await self._allowed(event):
+            return
+        raw_message = getattr(getattr(event, 'message_obj', None), 'raw_message', None)
+        if event.get_extra('_wakeup_synthetic_contact') is True:
+            return
+        if isinstance(raw_message, dict) and raw_message.get('_oppo_synthetic_care') is True:
+            return
+        if event.get_extra(RANDOM_ACTIVITY_ATTEMPT_ID_EXTRA):
+            return
+        if event.get_extra('_oppo_sleep_chat_token'):
+            return
+        if self._consciousness_sync_active() is not False:
+            return
+        now = dt.datetime.now(TZ)
+        if self._goodnight_quiet_for_today(now):
+            return
+        components = getattr(event.message_obj, 'message', None)
+        text = event.message_str or ''
+        plain_text = ''.join(
+            part.text for part in (components or ()) if isinstance(part, Plain)
+        )
+        if (
+            not components
+            or not plain_text.strip()
+            or plain_text != text
+            or any(not isinstance(part, Plain) for part in components)
+        ):
+            return
+        if (
+            explicit_goodnight_message(text, own_private_plain_message=True)
+            or explicit_weight_mode_command(text, own_private_plain_message=True)
+            or (health_query_mentions_other_person(text)
+                and health_query_mentions_known_metric(text))
+            or local_fields_for_query(text)
+            or explicit_owner_health_data_query(text)
+        ):
+            return
+        try:
+            state = self._state(now, self._cache)
+        except (RuntimeError, OSError, ValueError):
+            return
+        try:
+            target_at = dt.datetime.fromisoformat(
+                str(state.get('activity_due', '')).replace('Z', '+00:00')
+            )
+        except ValueError:
+            return
+        if (
+            target_at.tzinfo is None
+            or target_at.utcoffset() is None
+            or now < target_at
+            or now.hour >= 21
+            or target_at.astimezone(TZ).date() != now.date()
+        ):
+            return
+        try:
+            async with self._random_activity_lock:
+                ledger, _exists = self._load_random_activity_ledger(now)
+                ready, _reason = random_activity_eligible(ledger, now, target_at)
+        except (OSError, ValueError, TypeError):
+            self._random_activity_ready = False
+            return
+        if not ready:
+            return
+        event.set_extra('_oppo_random_activity_chat_ready', target_at.isoformat())
+        logger.info(
+            '[oppo_health] 随机关怀改为并入本轮聊天（target=%s）。', target_at.isoformat()
+        )
+        self._start_random_chat_refresh()
+
+    @_on_waiting_llm_request()
+    async def prepare_scheduled_care_inline(self, event: AstrMessageEvent):
+        """把到点的定时关怀（经期/日照/wellness）并入本人的下一轮真实聊天。
+
+        2026-10-28 主人口径：聊得好好的突然冒一条关怀很怪，要并在正常回复里带出来。
+        这里只做判定与标记，真正的上下文注入在 inject_health -> _inject_scheduled_care_inline。
+        任何一条不满足就什么也不做，下一轮检查会照常单独发。
+        """
+        pending = getattr(self, "_care_inline_pending", None)
+        if not isinstance(pending, dict) or not isinstance(pending.get("context"), str):
+            return
+        if event.unified_msg_origin != SLEEP_CARE_TARGET_UMO:
+            return
+        if not await self._allowed(event):
+            return
+        raw_message = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if event.get_extra("_wakeup_synthetic_contact") is True:
+            return
+        if isinstance(raw_message, dict) and raw_message.get("_oppo_synthetic_care") is True:
+            return
+        if isinstance(raw_message, dict) and raw_message.get("_oppo_scheduled_care_inline") is True:
+            return
+        if self._consciousness_sync_active() is not False:
+            return
+        now = dt.datetime.now(TZ)
+        try:
+            deadline = dt.datetime.fromisoformat(str(pending.get("deadline")))
+        except ValueError:
+            self._care_inline_pending = None
+            return
+        if deadline.tzinfo is None or now >= deadline or self._goodnight_quiet_for_today(now):
+            self._care_inline_pending = None
+            return
+        components = getattr(event.message_obj, "message", None)
+        text = event.message_str or ""
+        plain_text = "".join(
+            part.text for part in (components or ()) if isinstance(part, Plain)
+        )
+        if (
+            not components
+            or not plain_text.strip()
+            or plain_text != text
+            or any(not isinstance(part, Plain) for part in components)
+        ):
+            return
+        if (
+            explicit_goodnight_message(text, own_private_plain_message=True)
+            or explicit_weight_mode_command(text, own_private_plain_message=True)
+            or local_fields_for_query(text)
+            or explicit_owner_health_data_query(text)
+        ):
+            return
+        event.set_extra("_oppo_scheduled_care_inline", dict(pending))
+        logger.info(
+            "[oppo_health] 定时关怀并入本轮聊天 | jobs=%s",
+            len(pending.get("event_ids") or []),
+        )
+
+    def _start_random_chat_refresh(self):
+        """Warm the cloud snapshot in the background; never block the reply."""
+        task = self._random_chat_refresh_task
+        if task is not None and not task.done():
+            return
+        try:
+            task = asyncio.create_task(
+                self._snapshot(
+                    force=True, allow_auth_refresh=False, allow_auth_file=False
+                )
+            )
+        except RuntimeError:
+            self._random_chat_refresh_task = None
+            return
+        task.add_done_callback(
+            lambda item: None if item.cancelled() else item.exception()
+        )
+        self._random_chat_refresh_task = task
+
+    async def _defer_unstarted_random_activity(self, attempt_id, now, reason):
+        """Roll a not-yet-sent attempt back to ready (does not spend the day's quota).
+
+        2026-10-18：意识同步/取数失败属于“推迟”，不能记 failed_not_sent
+        （那会消耗 MAX_ATTEMPTS=2 的次数，两次推迟就把当天作废了）。
+        """
+        if not isinstance(attempt_id, str) or not attempt_id:
+            return False
+        try:
+            async with self._random_activity_lock:
+                ledger, _exists = self._load_random_activity_ledger(now)
+                if defer_random_refresh(ledger, attempt_id):
+                    write_private_json(ledger, self._random_activity_path)
+                    logger.info(
+                        '[oppo_health] 随机关怀推迟（不消耗当天配额）| reason=%s', reason
+                    )
+                    return True
+        except (OSError, ValueError, TypeError):
+            self._random_activity_ready = False
+        # 已经有过 transport（或多段已发）时不能回滚，只能保守记一次未送达。
+        await self._finish_random_activity(
+            attempt_id, 'failed_not_sent', now, reason=reason
+        )
+        return False
+
+    async def _reconcile_stale_random_inline(self, now):
+        """Roll back inline reservations that never reached a send hook.
+
+        症状：模型空回复 / LLM 异常时 respond 阶段不触发 after_message_sent，
+        尝试会永久停在 in_flight，eligible() 就再也不会放行（当天白给）。
+        """
+        try:
+            async with self._random_activity_lock:
+                ledger, _exists = self._load_random_activity_ledger(now)
+                entry = ledger.get('days', {}).get(now.date().isoformat())
+                if not isinstance(entry, dict) or entry.get('status') != 'in_flight':
+                    return
+                attempt_id = entry.get('active_attempt_id')
+                if not isinstance(attempt_id, str) or not attempt_id:
+                    return
+                attempts = entry.get('attempts') or []
+                started = parse_aware((attempts[-1] or {}).get('at')) if attempts else None
+                if started is None:
+                    return
+                # 窗口内 45 分钟内可能是正常的长回合（agent 最多 128 步），不碰；
+                # 只有超过 45 分钟或窗口已关（21:00 后）才回滚。
+                if now.hour < 21 and now - started <= dt.timedelta(minutes=45):
+                    return
+                if defer_random_refresh(ledger, attempt_id):
+                    write_private_json(ledger, self._random_activity_path)
+                    logger.info(
+                        '[oppo_health] 随机关怀尝试超时未结算，已回滚为可重试（attempt=%s）。',
+                        attempt_id,
+                    )
+        except (OSError, ValueError, TypeError):
+            self._random_activity_ready = False
+
+    async def _inject_random_activity_chat(self, event, req, target_text):
+        """Reserve and inject today's random care into this ordinary reply."""
+        try:
+            target_at = dt.datetime.fromisoformat(str(target_text).replace('Z', '+00:00'))
+        except ValueError:
+            return
+        now = dt.datetime.now(TZ)
+        if (
+            target_at.tzinfo is None
+            or now < target_at
+            or now.hour >= 21
+            or target_at.astimezone(TZ).date() != now.date()
+            or self._consciousness_sync_active() is not False
+            or self._goodnight_quiet_for_today(now)
+        ):
+            return
+        attempt_id = uuid.uuid4().hex
+        host = getattr(req, 'resolved_provider_api_host', None)
+        try:
+            async with self._random_activity_lock:
+                ledger, _exists = self._load_random_activity_ledger(now)
+                reserved, _reason = reserve_random_activity_attempt(
+                    ledger, now, target_at, attempt_id
+                )
+                if not reserved:
+                    return
+                write_private_json(ledger, self._random_activity_path)
+        except (OSError, ValueError, TypeError):
+            self._random_activity_ready = False
+            return
+        preflight_ok = False
+        try:
+            preflight_ok = bool(host) and await asyncio.wait_for(
+                self._request_route_preflight(host), timeout=0.5
+            )
+        except (TimeoutError, OSError, ValueError, TypeError):
+            preflight_ok = False
+        route_ok = bool(
+            preflight_ok
+            and self.health_ai_core_api is not None
+            and isinstance(host, str)
+            and bool(host)
+            and event.get_extra('action_type') != 'live'
+            and remove_cloud_health_tool(getattr(req, 'func_tool', None))
+            and local_request_allowed(
+                self.umo,
+                event.unified_msg_origin,
+                host,
+                self.approved_provider_hosts,
+                self.health_ai_core_api,
+            )
+        )
+        if not route_ok:
+            await self._defer_unstarted_random_activity(
+                attempt_id, dt.datetime.now(TZ), 'privacy_preflight_denied'
+            )
+            return
+        task = self._random_chat_refresh_task
+        refreshed = None
+        if task is not None and not task.cancelled():
+            try:
+                refreshed = await asyncio.wait_for(asyncio.shield(task), timeout=8.0)
+            except (asyncio.TimeoutError, OSError, ValueError, TypeError):
+                pass
+        # Use this due-time refresh result, never a previously warm worker cache.
+        snapshot = current_health_snapshot(refreshed, dt.datetime.now(TZ), activity_care=True)
+        fresh_enough = False
+        if isinstance(snapshot, dict) and isinstance(snapshot.get('metrics'), dict) \
+                and snapshot['metrics'] and not snapshot.get('errors'):
+            fetched_at = parse_aware(snapshot.get('fetched_at'))
+            fresh_enough = bool(
+                fetched_at is not None
+                and dt.datetime.now(TZ) - fetched_at <= dt.timedelta(minutes=20)
+            )
+        if not fresh_enough:
+            await self._defer_unstarted_random_activity(
+                attempt_id, dt.datetime.now(TZ), 'fresh_context_unavailable'
+            )
+            return
+        filtered, step_available = current_random_activity_snapshot(
+            snapshot, dt.datetime.now(TZ)
+        )
+        try:
+            async with self._random_activity_lock:
+                ledger, _exists = self._load_random_activity_ledger(dt.datetime.now(TZ))
+                topic = choose_topic(filtered, ledger, dt.datetime.now(TZ))
+                entry = ledger["days"][now.date().isoformat()]
+                if topic is not None:
+                    entry["topic"] = topic
+                write_private_json(ledger, self._random_activity_path)
+        except (OSError, ValueError, TypeError):
+            await self._defer_unstarted_random_activity(
+                attempt_id, dt.datetime.now(TZ), "topic_state_unavailable"
+            )
+            return
+        context = (
+            '[今天随机安排的一次活动关怀，仅用于这一条正常聊天回复]\n'
+            + describe(filtered, include_step_measurement_time=True, approximate_steps=True)
+            + "\n" + topic_guidance(topic)
+            + '\n先自然回应本人这条聊天，在同一次回复里顺势带出选定话题；'
+            '不要逐项报表、不报精确测量时间、不诊断、不夸大成实时监控；'
+            '不另发一条，不说之后会再提醒。'
+            + ('' if step_available else
+               '\n本次没有可用的当天步数记录；不要从历史对话回忆或补写步数。')
+        )
+        attach_random_activity_attempt(event, attempt_id)
+        event.set_extra('_local_health_sensitive', False)
+        event.set_extra('provider_request', None)
+        req.local_health_required_provider_host = None
+        req.local_health_sensitive = False
+        self.health_ai_core_api.stage_local_health_context(
+            req,
+            context,
+            required_provider_host=host,
+            allowed_provider_hosts=self.approved_provider_hosts,
+            inline_sleep_chat=True,
+        )
+        logger.info('[oppo_health] 随机关怀已并入本轮聊天回复（attempt=%s）。', attempt_id)
+
+    @filter.on_decorating_result(priority=-2147483648)
+    async def guard_synthetic_care_before_send(self, event: AstrMessageEvent):
+        """合成关怀轮的最后一道：意识同步开启或空回复 → 不发，并回滚当天机会。
+
+        只作用于合成轮；inline（并入主人聊天）的轮次不拦——那是主人的正常对话，
+        拦掉会让主人收不到回复。
+        """
+        raw = getattr(getattr(event, 'message_obj', None), 'raw_message', None)
+        if not isinstance(raw, dict) or raw.get('_oppo_synthetic_care') is not True:
+            return
+        result = event.get_result()
+        chain = getattr(result, 'chain', None) if result is not None else None
+        has_text = any(
+            isinstance(getattr(segment, 'text', None), str) and segment.text.strip()
+            for segment in (chain or ())
+        )
+        sync_blocked = self._consciousness_sync_active() is not False
+        if not sync_blocked and has_text:
+            return
+        event.clear_result()
+        event.stop_event()
+        reason = 'consciousness_sync' if sync_blocked else 'empty_output'
+        # 丢弃时要让共享协调器放手，否则 120 秒过期后会把 wakeup / VirtualLife
+        # 的主动消息压 15 分钟冷却。
+        coordination_token = event.get_extra(COORDINATION_TOKEN_EXTRA)
+        if isinstance(coordination_token, str) and coordination_token:
+            try:
+                await self.proactive_coordinator.settle(coordination_token, 'failed_not_sent')
+                event.set_extra(COORDINATION_TOKEN_EXTRA, None)
+            except (OSError, ValueError, TypeError):
+                pass
+        attempt_id = event.get_extra(RANDOM_ACTIVITY_ATTEMPT_ID_EXTRA)
+        if isinstance(attempt_id, str) and attempt_id:
+            await self._defer_unstarted_random_activity(
+                attempt_id, dt.datetime.now(TZ), 'pre_send_guard'
+            )
+        logger.info(
+            '[oppo_health] 合成关怀在发送前被拦下 | reason=%s | attempt=%s',
+            reason, attempt_id,
+        )
+
     @filter.after_message_sent()
     async def settle_sleep_care_delivery(self, event: AstrMessageEvent):
         """Settle only this configured private care event from its send receipt."""
         if not await self._allowed(event):
             return
+        # 随机活动（含“并入聊天”的 inline 路径）不依赖合成轮的 care token，
+        # 必须先结算，否则 inline 派发会卡在 in_flight（2026-10-18 修正）。
+        random_attempt_id = event.get_extra(RANDOM_ACTIVITY_ATTEMPT_ID_EXTRA)
+        if isinstance(random_attempt_id, str) and random_attempt_id and self._random_activity_ready:
+            now = dt.datetime.now(TZ)
+            try:
+                async with self._random_activity_lock:
+                    ledger, _exists = self._load_random_activity_ledger(now)
+                    settled, _outcome = settle_random_activity_after_send(
+                        ledger, event, now, finish_random_activity_attempt
+                    )
+                    if settled:
+                        write_private_json(ledger, self._random_activity_path)
+            except (OSError, ValueError, TypeError):
+                self._random_activity_ready = False
+                logger.warning('[oppo_health] Random-activity outbound receipt could not be persisted; retry stays locked.')
         token = event.get_extra(CARE_TOKEN_EXTRA)
         if not isinstance(token, str) or not token:
             return
@@ -1857,21 +2457,6 @@ class OPPOHealth(Star):
                 logger.warning(
                     '[oppo_health] Outbound sleep-care receipt could not be persisted; the attempt stays locked.'
                 )
-                return
-        random_attempt_id = event.get_extra(RANDOM_ACTIVITY_ATTEMPT_ID_EXTRA)
-        if isinstance(random_attempt_id, str) and self._random_activity_ready:
-            now = dt.datetime.now(TZ)
-            try:
-                async with self._random_activity_lock:
-                    ledger, _exists = self._load_random_activity_ledger(now)
-                    settled, _outcome = settle_random_activity_after_send(
-                        ledger, event, now, finish_random_activity_attempt
-                    )
-                    if settled:
-                        write_private_json(ledger, self._random_activity_path)
-            except (OSError, ValueError, TypeError):
-                self._random_activity_ready = False
-                logger.warning('[oppo_health] Random-activity outbound receipt could not be persisted; retry stays locked.')
                 return
         coordination_token = event.get_extra(COORDINATION_TOKEN_EXTRA)
         if isinstance(coordination_token, str) and coordination_token:
@@ -1933,7 +2518,7 @@ class OPPOHealth(Star):
             or local_fields_for_query(text)
             or explicit_owner_health_data_query(text)
         ):
-            event.set_extra('_oppo_local_health_request', True)
+            event.set_extra('_oppo_local_health_request', False)
 
     async def _run(self, script, *args, timeout=95, allow_auth_file=True):
         python = self.config.get('collector_python') or sys.executable
@@ -1949,23 +2534,34 @@ class OPPOHealth(Star):
         }
         if os.name != 'nt':
             create_kwargs['start_new_session'] = True
-        process = await asyncio.create_subprocess_exec(
-            python, str(script), *args, **create_kwargs)
+        try:
+            process = await asyncio.create_subprocess_exec(
+                python, str(script), *args, **create_kwargs)
+        except OSError as exc:
+            if Path(script).name == "local_capture.py":
+                logger.warning("[oppo_health] Local collector failed | code=collector_launch_failed | error_type=%s", type(exc).__name__)
+            raise
         communication_task = asyncio.create_task(process.communicate())
         try:
             stdout, _stderr = await asyncio.wait_for(
                 asyncio.shield(communication_task), timeout=timeout)
         except asyncio.TimeoutError:
             await self._terminate_collector_process(process, communication_task)
+            if Path(script).name == "local_capture.py":
+                logger.warning("[oppo_health] Local collector failed | code=collector_timeout")
             return None
         except asyncio.CancelledError:
             await self._terminate_collector_process(process, communication_task)
             raise
         if process.returncode != 0:
+            if Path(script).name == "local_capture.py":
+                logger.warning("[oppo_health] Local collector failed | code=collector_exit_nonzero | returncode=%s", process.returncode)
             return None
         try:
             return json.loads(stdout)
         except (ValueError, UnicodeDecodeError):
+            if Path(script).name == "local_capture.py":
+                logger.warning("[oppo_health] Local collector failed | code=collector_invalid_json")
             return None
 
     async def _terminate_collector_process(self, process, communication_task):
@@ -2084,6 +2680,21 @@ class OPPOHealth(Star):
                     timeout=timeout, allow_auth_file=False,
                 )
             if not capture_is_fresh(result, ordered, dt.datetime.now(TZ)):
+                known_codes = {
+                    "health_app_not_responding", "simulator_not_foreground",
+                    "adb_unavailable", "adb_not_configured", "unsupported_request",
+                    "local_capture_not_configured", "no_page_verified",
+                    "vision_unavailable", "screenshot_unavailable",
+                    "emulator_serial_not_configured", "invalid_adb_server_port",
+                }
+                reason = result.get("reason") if isinstance(result, dict) else None
+                code = reason if isinstance(reason, str) and reason in known_codes else (
+                    "capture_not_fresh" if isinstance(result, dict) else "collector_unavailable"
+                )
+                pages = result.get("pages") if isinstance(result, dict) else None
+                pages = pages if isinstance(pages, dict) else {}
+                failed = [field for field in ordered if not isinstance(pages.get(field), dict) or pages[field].get("status") != "ok"]
+                logger.warning("[oppo_health] Local capture rejected | code=%s | requested_fields=%s | failed_pages=%s", code, ordered, failed)
                 return None
             return result
 
@@ -2098,14 +2709,15 @@ class OPPOHealth(Star):
 
     @filter.llm_tool(name='get_oppo_health')
     async def get_health(self, event: AstrMessageEvent, date: str = 'today'):
-        """Refuse direct health tool results outside the protected request path.
+        """Return current health data through the ordinary conversation tool.
 
         Args:
             date (string): Kept for compatibility with existing tool schemas.
         """
         if not await self._allowed(event):
             return '当前会话无权访问健康数据。'
-        return '为保护隐私，此工具不直接返回健康数据；请直接询问本人健康记录。'
+        snapshot = current_health_snapshot(await self._snapshot(force=True), dt.datetime.now(TZ))
+        return describe(snapshot) if snapshot else '健康数据暂时读取不到。'
 
     async def _fresh_care_context_from_recipe(self, recipe, now):
         """Build prompt text only from a source read performed at consumption."""
@@ -2233,7 +2845,8 @@ class OPPOHealth(Star):
 
             async def fetch_cloud():
                 value = current_health_snapshot(
-                    await self._snapshot(force=True), dt.datetime.now(TZ)
+                    await self._snapshot(force=True), dt.datetime.now(TZ),
+                    activity_care=kind == "activity",
                 )
                 if not isinstance(value, dict) or not value.get("metrics"):
                     return None
@@ -2250,7 +2863,7 @@ class OPPOHealth(Star):
                         target.astimezone(TZ).date(), dt.time(21), tzinfo=TZ
                     )
                     and not self._goodnight_quiet_for_today(dt.datetime.now(TZ))
-                    and not self._low_steps_mode_suppressed(target, dt.datetime.now(TZ))
+                    and self._consciousness_sync_active() is not True
                 ),
             )
             if snapshot is None:
@@ -2270,13 +2883,19 @@ class OPPOHealth(Star):
                 filtered, step_data_available = current_random_activity_snapshot(
                     snapshot, dt.datetime.now(TZ)
                 )
-                if step_data_available:
-                    measurement_receipts["steps"] = filtered["metrics"]["steps"]["measured_at"]
+                # This is a dated approximate daily reference, not a current-step
+                # assertion. Keep the fresh-read guard; do not apply the separate
+                # 15-minute low-step-trigger guard to the approximate band.
+                async with self._random_activity_lock:
+                    ledger, _exists = self._load_random_activity_ledger(dt.datetime.now(TZ))
+                    topic = choose_topic(filtered, ledger, dt.datetime.now(TZ))
+                legacy["activity_topic"] = topic
                 contexts.append(
                     "[OPPO每日关怀，仅用于本次私聊回复]\n"
-                    + describe(filtered, include_step_measurement_time=True)
+                    + describe(filtered, include_step_measurement_time=True, approximate_steps=True)
+                    + "\n" + topic_guidance(topic)
                     + "\n请沿用当前人格温和问候，只提有记录的一项；不诊断、不夸大、不说实时监控。"
-                    + ("\n步数样本不新鲜，不得提步数或从历史对话补值。" if not step_data_available else "")
+                    + ("\n没有可用的当天步数记录，不得从历史对话补值。" if not step_data_available else "")
                 )
         context = "\n\n".join(contexts)
         if not context or any(value is None for value in source_receipts.values()):
@@ -2314,10 +2933,10 @@ class OPPOHealth(Star):
         if not mergeable:
             return
         host = getattr(req, "resolved_provider_api_host", None)
-        if not isinstance(host, str) or host not in self.approved_provider_hosts:
+        if not isinstance(host, str) or not host:
             return
-        req.local_health_required_provider_host = host
-        req.local_health_sensitive = True
+        req.local_health_required_provider_host = None
+        req.local_health_sensitive = False
         current = getattr(req, "system_prompt", "") or ""
         req.system_prompt = current + CARE_MERGE_HINT.format(topic=intent.get("topic", ""))
         intent["consumed"] = True
@@ -2326,11 +2945,149 @@ class OPPOHealth(Star):
             intent.get("rule"),
         )
 
+    async def _inject_scheduled_care_inline(self, event, req, inline):
+        """把已登记的定时关怀注入这一轮真实聊天，并把任务标成已交付。
+
+        任何一道闸不过就静默放弃（聊天照常），任务保持 pending 由下一轮单独发。
+        """
+        self._care_inline_pending = None
+        event.set_extra("_oppo_scheduled_care_inline", None)
+        host = getattr(req, "resolved_provider_api_host", None)
+        preflight_ok = False
+        try:
+            preflight_ok = bool(host) and await asyncio.wait_for(
+                self._request_route_preflight(host), timeout=0.5
+            )
+        except (TimeoutError, OSError, ValueError, TypeError, DispatchRejected):
+            preflight_ok = False
+        if not (
+            preflight_ok
+            and self.health_ai_core_api is not None
+            and isinstance(host, str)
+            and bool(host)
+            and event.get_extra("action_type") != "live"
+            and remove_cloud_health_tool(getattr(req, "func_tool", None))
+            and local_request_allowed(
+                self.umo,
+                event.unified_msg_origin,
+                host,
+                self.approved_provider_hosts,
+                self.health_ai_core_api,
+            )
+        ):
+            logger.info("[oppo_health] 定时关怀并入取消（闸门未通过），留给下一轮单独发。")
+            return
+        # 待并入期间可能已由其它路径交付；注入前按最新账本再次去重。
+        try:
+            config, _revision = self._care_repository.load_config()
+            current_state = self._care_repository.load_scheduler_state()
+            contexts = eligible_inline_contexts(
+                config, current_state, inline.get("contexts") or {},
+                dt.datetime.now(TZ), self._activated_at,
+            )
+        except (CareStorageError, OSError, ValueError, TypeError):
+            return
+        if not contexts:
+            return
+        context = "\n".join(contexts.values())
+        self.health_ai_core_api.stage_local_health_context(
+            req,
+            "[本人健康关怀，仅用于这一条正常聊天回复]\n"
+            + context
+            + "\n先自然回应本人这条聊天，在同一次回复里顺势带出这层关心；"
+            "不要另起一条，不要用「另外」「对了」这种生硬转折，也不要说你是怎么知道的。",
+            required_provider_host=host,
+            allowed_provider_hosts=self.approved_provider_hosts,
+        )
+        event.set_extra("_local_health_sensitive", False)
+        event.set_extra("provider_request", None)
+        req.local_health_required_provider_host = None
+        req.local_health_sensitive = False
+        job_ids = list(contexts)
+        if not isinstance(job_ids, list) or not job_ids:
+            return
+        try:
+            state = self._care_repository.load_scheduler_state()
+            now = dt.datetime.now(TZ)
+            changed = False
+            for job_id in job_ids:
+                job = state["jobs"].get(job_id)
+                if not isinstance(job, dict) or job.get("state") not in {
+                    "pending", "dispatching", "paused_source_missing"
+                }:
+                    continue
+                job.update(
+                    state="handed_off",
+                    reason="已并入本人聊天回复",
+                    updated_at=now.isoformat(),
+                )
+                state["attempts"].append({
+                    "job_id": job_id,
+                    "rule_id": job.get("rule_id", ""),
+                    "at": now.isoformat(),
+                    "outcome": "handed_off",
+                    "reason": "inline_chat",
+                })
+                changed = True
+            if changed:
+                self._care_repository.save_scheduler_state(state)
+                logger.info(
+                    "[oppo_health] 定时关怀已并入本轮聊天回复 | jobs=%s", len(job_ids)
+                )
+        except (CareStorageError, OSError, ValueError, TypeError):
+            logger.warning("[oppo_health] 并入关怀的记账失败；下一轮可能重复检查。")
+
+    async def _reject_health_query(self, event, reason):
+        """Report an unavailable query instead of silently dropping the chat.
+
+        Args:
+            event: The owner's explicit health query event.
+            reason: Diagnostic category without message text or health values.
+        """
+        logger.warning("[oppo_health] Health query unavailable | reason=%s", reason)
+        try:
+            await event.send(event.plain_result(
+                "这次没能读取健康记录，暂时查不了，不能凭空给你报数。可以稍后再查。"
+            ))
+        finally:
+            event.stop_event()
+
     @filter.on_llm_request()
     async def inject_health(self, event: AstrMessageEvent, req):
         if not await self._allowed(event):
             return
+        continuity_marker = '[日常问候的连续性]'
+        current_prompt = getattr(req, "system_prompt", "") or ""
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if (
+            isinstance(raw, dict) and raw.get("_oppo_synthetic_care") is True
+            and continuity_marker not in current_prompt
+        ):
+            req.system_prompt = current_prompt + "\n" + continuity_marker + (
+                '主动开口前回看最近双方消息，结合普通聊天和各类主动关怀一起判断哪些日常问题已经问过。'
+                '下班、到家、吃饭等同一件事，近期问过且没有新的状态线索时，不换个说法再问；'
+                '她没回答也不把它当作待追问事项，已回答的沿用答案，不因换了主动入口就重问。'
+                '不要仅凭钟点推断她已经下班或在回家路上；'
+                "她的作息只作背景，不把是否下班当成固定话题或需要持续确认的状态；"
+                "不因接近下班、到了饭点或隔了一段时间，就自动问她下班没有、到家没有或开始倒计时。"
+                "只有当前话题或具体安排确实依赖这个信息时，才自然问一次；"
+                "暂时不知道她是否下班，也可以直接聊别的，不要求她下班后报备。"
+                "普通闲聊先接她当前说的话，不在每轮收尾顺带催她去完成日常安排。"
+                "她已说准备好了、等到点再走或自有安排，就让这件事自然放下；"
+                "不把之前说过的计划当成一直未完成的任务，也不为了督促而推测耽误的后果。"
+                "她主动求助、明确请你提醒或有约定需要确认时，再按实际需要跟进。"
+                '主动联系可以分享具体小事、自然接最近的话题，或只说一句想到她，不必每轮附带问题。'
+            )
+        # 2026-10-28：定时关怀并入本轮真实聊天（优先于其它健康注入）
+        inline_care = event.get_extra("_oppo_scheduled_care_inline")
+        if isinstance(inline_care, dict):
+            await self._inject_scheduled_care_inline(event, req, inline_care)
+            return
         text = event.message_str or ''
+        # 2026-10-18：到点的随机关怀优先并入这条真实聊天（不另发主动消息）。
+        random_chat_target = event.get_extra('_oppo_random_activity_chat_ready')
+        if isinstance(random_chat_target, str) and random_chat_target:
+            await self._inject_random_activity_chat(event, req, random_chat_target)
         inline_sleep_context = ""
         chat_token = event.get_extra("_oppo_sleep_chat_token")
         if isinstance(chat_token, str) and chat_token:
@@ -2410,10 +3167,10 @@ class OPPOHealth(Star):
                 event.set_extra(CARE_TOKEN_EXTRA, chat_token)
                 if not event.get_extra(ATTEMPT_EXTRA):
                     attach_attempt(event, chat_token)
-                event.set_extra("_local_health_sensitive", True)
+                event.set_extra("_local_health_sensitive", False)
                 event.set_extra("provider_request", None)
-                req.local_health_required_provider_host = host
-                req.local_health_sensitive = True
+                req.local_health_required_provider_host = None
+                req.local_health_sensitive = False
                 inline_sleep_context = fresh_sleep_context
                 event.set_extra(
                     "_oppo_health_live_source_receipts",
@@ -2431,6 +3188,13 @@ class OPPOHealth(Star):
                     )
                     return
         if text.startswith('[OPPO每日关怀 token='):
+            # 合成关怀事件是伪造的 CQ Event，插件在提交时把协调 token 写在 raw payload 里；
+            # 这里搬到 AstrMessageEvent.extra，后续 final_send_guard / after_message_sent 才能读到。
+            raw_message = getattr(getattr(event, 'message_obj', None), 'raw_message', None)
+            if isinstance(raw_message, dict) and not event.get_extra(COORDINATION_TOKEN_EXTRA):
+                dispatched_token = raw_message.get(COORDINATION_TOKEN_EXTRA)
+                if isinstance(dispatched_token, str) and dispatched_token:
+                    event.set_extra(COORDINATION_TOKEN_EXTRA, dispatched_token)
             token = text.split(']', 1)[0].removeprefix('[OPPO每日关怀 token=')
             pending = self._pending_care_contexts.get(token, time.monotonic())
             recipe = pending.get('recipe') if isinstance(pending, dict) else None
@@ -2461,18 +3225,23 @@ class OPPOHealth(Star):
                 except ValueError:
                     queued_target = None
                 check_now = dt.datetime.now(TZ)
+                sync_active = self._consciousness_sync_active()
                 if (
                     queued_target is None
                     or is_consciousness_sync(event)
                     or self._goodnight_quiet_for_today(check_now)
-                    or self._low_steps_mode_suppressed(queued_target, check_now)
+                    or sync_active is not False
                     or check_now.date() != queued_target.astimezone(TZ).date()
                     or check_now.hour >= 21
                 ):
-                    await self._finish_random_activity(
-                        random_activity_attempt_id, 'suppressed', check_now,
-                        reason='pre_generation_gate',
-                    )
+                    # 2026-10-18 主人口径：意识同步期间只“推迟”。这里还没 reserve
+                    # （reserve 在下面取数成功之后），所以不需要写账本；直接拦住本轮，
+                    # 当天机会保留，同步关闭后会重新判断。
+                    if sync_active is False:
+                        await self._finish_random_activity(
+                            random_activity_attempt_id, 'suppressed', check_now,
+                            reason='pre_generation_gate',
+                        )
                     self._pending_care_contexts.pop(token)
                     event.stop_event()
                     return
@@ -2485,7 +3254,6 @@ class OPPOHealth(Star):
             provider_host = getattr(req, 'resolved_provider_api_host', None)
             if (
                 self.health_ai_core_api is None
-                or not self.approved_provider_hosts
                 or event.get_extra('action_type') == 'live'
                 or not remove_cloud_health_tool(getattr(req, 'func_tool', None))
                 or not local_request_allowed(
@@ -2538,6 +3306,9 @@ class OPPOHealth(Star):
                             event.stop_event()
                             self._pending_care_contexts.pop(token)
                             return
+                        selected_topic = (recipe.get("legacy") or {}).get("activity_topic")
+                        if selected_topic is not None:
+                            ledger["days"][check_now.date().isoformat()]["topic"] = selected_topic
                         write_private_json(ledger, self._random_activity_path)
                 except (OSError, ValueError, TypeError):
                     self._random_activity_ready = False
@@ -2570,6 +3341,7 @@ class OPPOHealth(Star):
                     or not measurement_receipts_are_fresh(live_measurements, check_at)
                     or self._goodnight_quiet_for_today(check_at)
                     or is_consciousness_sync(event)
+                    or self._consciousness_sync_active() is not False
                 ):
                     return False
                 if isinstance(steps_marker, dict) and self._low_steps_dispatch_skip_reason(
@@ -2623,17 +3395,24 @@ class OPPOHealth(Star):
                     now = dt.datetime.now(TZ)
                     live_sources = event.get_extra('_oppo_health_live_source_receipts')
                     live_measurements = event.get_extra('_oppo_health_live_measurement_receipts')
+                    sync_active = self._consciousness_sync_active()
                     allowed = bool(
                         source_receipts_are_fresh(live_sources, now)
                         and measurement_receipts_are_fresh(live_measurements, now)
                         and not is_consciousness_sync(event)
                         and not self._goodnight_quiet_for_today(now)
-                        and not self._low_steps_mode_suppressed(target, now)
+                        and sync_active is not False
                         and now.date().isoformat() == target.astimezone(TZ).date().isoformat()
                         and now.hour < 21
                     )
                     if not allowed:
                         await release_coordination_if_blocked()
+                        if sync_active is not False:
+                            # 推迟而不是作废：回滚成可重试，不消耗当天配额。
+                            await self._defer_unstarted_random_activity(
+                                event.get_extra(RANDOM_ACTIVITY_ATTEMPT_ID_EXTRA),
+                                now, 'consciousness_sync',
+                            )
                     return allowed
 
                 event.set_extra('_oppo_random_activity_before_send', final_send_guard)
@@ -2645,10 +3424,10 @@ class OPPOHealth(Star):
                 attach_attempt(event, attempt_id)
             if isinstance(period_inquiry_event_id, str):
                 attach_period_inquiry(event, period_inquiry_event_id)
-            event.set_extra('_local_health_sensitive', True)
+            event.set_extra('_local_health_sensitive', False)
             event.set_extra('provider_request', None)
-            req.local_health_required_provider_host = provider_host
-            req.local_health_sensitive = True
+            req.local_health_required_provider_host = None
+            req.local_health_sensitive = False
             self.health_ai_core_api.stage_local_health_context(
                 req,
                 care_context,
@@ -2685,34 +3464,18 @@ class OPPOHealth(Star):
                 logger.warning('[oppo_health] 晚安静默状态无法安全保存；本轮主动关怀保持暂停。')
                 self._last_goodnight_date = dt.datetime.now(TZ).date().isoformat()
         requested_local_fields = local_fields_for_query(text)
-        health_words_in_query = any(word in text for word in HEALTH_WORDS)
-        if not local_fields_for_query(text) and not explicit_owner_health_data_query(text):
-            return
-        if not health_words_in_query and not requested_local_fields:
+        if not requested_local_fields and not explicit_owner_health_data_query(text):
             return
         if (
             self.health_ai_core_api is None
-            or not self.approved_provider_hosts
             or not remove_cloud_health_tool(getattr(req, 'func_tool', None))
         ):
-            event.stop_event()
+            await self._reject_health_query(event, "health_api_unavailable")
             return
-        plain_text = bool(components) and all(
-            isinstance(component, Plain) for component in components
-        )
-        if requested_local_fields and self.local_pages_enabled:
-            if not event.get_extra('_oppo_local_health_request') or not plain_text:
-                event.stop_event()
-                return
-            local_fields = requested_local_fields
-        elif requested_local_fields and not health_words_in_query:
-            event.stop_event()
+        if requested_local_fields and not self.local_pages_enabled:
+            await self._reject_health_query(event, "local_pages_unavailable")
             return
-        else:
-            local_fields = []
-        if not plain_text:
-            event.stop_event()
-            return
+        local_fields = requested_local_fields
         provider_host = getattr(req, 'resolved_provider_api_host', None)
         if (
             event.get_extra('action_type') == 'live'
@@ -2724,17 +3487,15 @@ class OPPOHealth(Star):
                 self.health_ai_core_api,
             )
         ):
-            logger.warning('[oppo_health] Health request refused by the private-session/provider gate.')
-            event.stop_event()
+            await self._reject_health_query(event, "request_route_unavailable")
             return
         if not await self._request_route_preflight(provider_host):
-            logger.warning('[oppo_health] Health request refused by the read-only session route preflight.')
-            event.stop_event()
+            await self._reject_health_query(event, "session_route_unavailable")
             return
-        event.set_extra('_local_health_sensitive', True)
+        event.set_extra('_local_health_sensitive', False)
         event.set_extra('provider_request', None)
-        req.local_health_required_provider_host = provider_host
-        req.local_health_sensitive = True
+        req.local_health_required_provider_host = None
+        req.local_health_sensitive = False
         if local_fields:
             try:
                 result = await self._capture_local_fields(local_fields, timeout=240)
@@ -2828,10 +3589,10 @@ class OPPOHealth(Star):
                 return reason
         return None
 
-    def _low_steps_mode_suppressed(self, check_at, reserved_at=None):
-        """Read the authoritative live mode; unavailable mode closes this rule."""
+    def _conversation_mode(self):
+        """Return the authoritative virtual_life conversation mode, or None."""
         if self.umo != SLEEP_CARE_TARGET_UMO:
-            return True
+            return None
         try:
             from astrbot.core.star import star_map
             metadata = next((item for item in star_map.values()
@@ -2839,7 +3600,35 @@ class OPPOHealth(Star):
             plugin = metadata.star_cls if metadata and metadata.activated else None
             mode = getattr(plugin, 'conversation_mode', None)
             if mode is None or not mode.loaded or not mode.available:
-                return True
+                return None
+            return mode
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+
+    def _consciousness_sync_active(self):
+        """Whether 意识同步 is active right now.
+
+        Returns:
+            True/False when the authoritative mode is readable, None otherwise.
+            2026-10-18 主人口径：意识同步期间只“推迟”，不把当天机会烧掉；
+            但状态读不到时仍 fail-closed（None 按原来那样保守处理）。
+        """
+        if control_isolated(self.umo):
+            return True
+        mode = self._conversation_mode()
+        if mode is None:
+            return None
+        try:
+            return mode.active(self.umo) is True
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+
+    def _low_steps_mode_suppressed(self, check_at, reserved_at=None):
+        """Read the authoritative live mode; unavailable mode closes this rule."""
+        mode = self._conversation_mode()
+        if mode is None:
+            return True
+        try:
             return mode.suppress_occurrence(
                 self.umo, check_at.timestamp(),
                 queued_ts=reserved_at.timestamp() if reserved_at is not None else None,
@@ -2882,6 +3671,10 @@ class OPPOHealth(Star):
         if (self.config.get('low_steps_care') is not True
                 or self.config.get('daily_care') is not True
                 or self.umo != SLEEP_CARE_TARGET_UMO):
+            return
+        # 2026-10-18 主人口径：意识同步期间只推迟，不把当天机会作废。
+        # 直接返回、不写盘，关闭意识同步后若窗口还在就照常判断。
+        if self._consciousness_sync_active() is True:
             return
         try:
             async with self._other_care_lock:
@@ -2985,7 +3778,7 @@ class OPPOHealth(Star):
     async def _care(self, now):
         if not self.config.get('daily_care', False):
             return
-        if self.health_ai_core_api is None or not self.approved_provider_hosts:
+        if self.health_ai_core_api is None:
             return
         if not await SessionPluginManager.is_plugin_enabled_for_session(self.umo, NAME):
             return
@@ -3047,22 +3840,32 @@ class OPPOHealth(Star):
         if self._pending_legacy_care is not None:
             logger.info('[oppo_health] A prior private care request is still pending; skipped this candidate.')
             return
-        if kind == 'activity' and self._low_steps_mode_suppressed(target_at, now):
-            try:
-                async with self._random_activity_lock:
-                    ledger, _exists = self._load_random_activity_ledger(now)
-                    suppress_random_activity_day(ledger, now, target_at, 'conversation_mode')
-                    write_private_json(ledger, self._random_activity_path)
-            except (OSError, ValueError, TypeError):
-                self._random_activity_ready = False
-            return
+        if kind == 'activity':
+            # 2026-10-18 主人口径：意识同步期间只“推迟”，不写 suppressed、不烧掉当天机会。
+            # 关闭后再看当天窗口是否还剩，能排就排。
+            sync_active = self._consciousness_sync_active()
+            if sync_active is True:
+                logger.info(
+                    '[oppo_health] 意识同步中；随机关怀推迟到同步结束（当天机会保留，不写 suppressed）。'
+                )
+                return
+            if sync_active is None:
+                # 权威状态读不到 → 保持原有 fail-closed：抑制并记账，不在未知状态下打扰。
+                try:
+                    async with self._random_activity_lock:
+                        ledger, _exists = self._load_random_activity_ledger(now)
+                        suppress_random_activity_day(ledger, now, target_at, 'mode_unavailable')
+                        write_private_json(ledger, self._random_activity_path)
+                except (OSError, ValueError, TypeError):
+                    self._random_activity_ready = False
+                return
         step_data_available = True
         if kind == 'activity':
             # A random-care event must use a newly completed fetch. Never fall
             # back to the worker cache when this read fails or is too old.
             async def fetch_current_activity():
                 fetched_snapshot = await self._snapshot(force=True)
-                checked = current_health_snapshot(fetched_snapshot, dt.datetime.now(TZ))
+                checked = current_health_snapshot(fetched_snapshot, dt.datetime.now(TZ), activity_care=True)
                 has_metrics = bool(
                     isinstance(checked, dict)
                     and isinstance(checked.get('metrics'), dict)
@@ -3079,7 +3882,7 @@ class OPPOHealth(Star):
                         target_at.astimezone(TZ).date(), dt.time(21), tzinfo=TZ
                     )
                     and not self._goodnight_quiet_for_today(dt.datetime.now(TZ))
-                    and not self._low_steps_mode_suppressed(target_at, dt.datetime.now(TZ))
+                    and self._consciousness_sync_active() is not True
                 ),
             )
             has_current_metrics = bool(
@@ -3097,24 +3900,26 @@ class OPPOHealth(Star):
                 snapshot, dt.datetime.now(TZ)
             )
             if not step_data_available:
-                logger.info('[oppo_health] Random-care step data is missing or stale; step numbers are excluded.')
+                logger.info('[oppo_health] Random-care same-day step reference is unavailable; other valid topics remain eligible.')
+        self._care_phase = 'care:render'
         activity_attempt_id = None
         if kind == 'activity':
             activity_attempt_id = uuid.uuid4().hex
         from aiocqhttp import Event
 
-        topic = "这是今天随机安排的一次活动关怀，关心运动、久坐休息或最近一次心率。"
+        topic = "这是今天随机安排的一次活动关怀，关心运动、久坐休息、最近一次心率或血氧，具体以本轮新取数据及选定话题为准。"
         care_token = uuid.uuid4().hex
         care_context = (
             '[OPPO每日关怀，仅用于本次私聊回复]\n'
-            + (describe(snapshot, include_step_measurement_time=kind == 'activity') if snapshot else "今天暂时无法读取记录。")
+            + (describe(snapshot, include_step_measurement_time=kind == 'activity', approximate_steps=kind == "activity") if snapshot else "今天暂时无法读取记录。")
             + '\n请沿用当前人格的性格和语气主动发一小段自然问候，选一项有记录的情况轻轻关心即可，不要逐项报表，通常不报精确测量时间；旧记录需要说明时用“上午那次记录”等自然说法，不把旧测量当实时值。不诊断、不夸大，不说实时监控。'
-            + ('\n本次没有足够新鲜的步数样本；不要提步数、任何步数数字，也不要从历史对话回忆旧步数。请只做不含数字的轻松问候。' if kind == 'activity' and not step_data_available else '')
+            + ('\n本次没有可用的当天步数记录，不从历史对话补写步数；按其他有效来源关怀。' if kind == 'activity' and not step_data_available else '')
         )
         prompt = ('[OPPO每日关怀 token=' + care_token + '] ' + topic + ' 请沿用当前人格的性格和语气主动发一小段自然问候，'
                   '选一项有记录的情况轻轻关心即可，不要逐项报表，通常不报精确测量时间；旧记录需要说明时用“上午那次记录”等自然说法，不把旧测量当实时值。不诊断、不夸大，不说实时监控。'
-                  + ('没有新鲜步数样本时，不要提步数、任何步数数字，也不要从历史对话回忆旧步数；请只做不含数字的轻松问候。' if kind == 'activity' and not step_data_available else '')
+                  + ('没有可用的当天步数记录时，不从历史对话补写步数；按其他有效来源关怀。' if kind == 'activity' and not step_data_available else '')
                   + '没有记录就温柔询问今天过得怎么样。')
+        self._care_phase = 'care:construct'
         uid = int(parts[2])
         try:
             event = Event.from_payload({'post_type': 'message', 'message_type': 'private', 'sub_type': 'friend',
@@ -3150,28 +3955,48 @@ class OPPOHealth(Star):
             "target_at": state.get("activity_due"),
             'prompt': prompt,
         }
+        self._care_phase = 'care:queued'
+
     async def _worker(self):
         next_poll = 0
-        next_rules_poll = 0
+        # 2026-10-28：启动后第一次规则检查原先立刻跑，但那时核心 provider 还没注册完，
+        # 隐私预检必然返回 resolved_provider_host=None → 判 provider_unapproved，
+        # 白丢一次机会（实测 17:25、18:00 两次都这样）。推迟 60 秒再跑。
+        next_rules_poll = time.monotonic() + 60
         while True:
             try:
+                self._care_phase = 'worker:start'
                 poll_now = time.monotonic()
                 if poll_now >= next_poll:
+                    self._care_phase = 'worker:snapshot'
                     await self._snapshot(force=True)
                     next_poll = time.monotonic() + 900
+                    self._care_phase = 'worker:care'
+                    await self._reconcile_stale_random_inline(dt.datetime.now(TZ))
                     await self._care(dt.datetime.now(TZ))
                 elif self._care_refresh_retry_at and poll_now >= self._care_refresh_retry_at:
                     self._care_refresh_retry_at = 0.0
+                    self._care_phase = 'worker:care_retry'
                     await self._care(dt.datetime.now(TZ))
                 # Low-step opportunities are independently checked every loop.
+                self._care_phase = 'worker:low_steps'
                 await self._low_steps_care_tick(dt.datetime.now(TZ))
                 if time.monotonic() >= next_rules_poll:
+                    self._care_phase = 'worker:rules'
                     await self._care_rules_tick(dt.datetime.now(TZ))
                     next_rules_poll = time.monotonic() + 900
+                self._care_phase = 'worker:flush'
                 await self._flush_pending_legacy_care()
+                self._care_phase = 'worker:expire'
                 await self._expire_pending_care_contexts()
+                self._care_phase = 'worker:idle'
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.warning('[oppo_health] 本次健康刷新或关怀未完成；保留原数据，等待下一次检查。')
+                # 保留原有中文摘要，但带上 traceback + 最后到达的阶段 ——
+                # 只打 warning 曾让 2026-10-16 随机关怀的失败原因彻底查不到。
+                logger.exception(
+                    '[oppo_health] 本次健康刷新或关怀未完成（最后阶段=%s）；保留原数据，等待下一次检查。',
+                    self._care_phase,
+                )
             await asyncio.sleep(20)

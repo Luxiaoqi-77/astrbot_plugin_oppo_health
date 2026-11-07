@@ -133,6 +133,13 @@ class CorePreflightIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
             def __init__(self):
                 self.extras = {}
+                self.sent = []
+
+            def plain_result(self, text):
+                return text
+
+            async def send(self, result):
+                self.sent.append(result)
 
             def get_extra(self, name):
                 return self.extras.get(name)
@@ -172,6 +179,8 @@ class CorePreflightIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     await plugin.inject_health(event, request)
 
         self.assertTrue(event.stopped)
+        self.assertEqual(len(event.sent), 1)
+        self.assertIn("暂时查不了", event.sent[0])
         plugin._run.assert_not_awaited()
         self.assertEqual(context.provider_lookups, [])
 

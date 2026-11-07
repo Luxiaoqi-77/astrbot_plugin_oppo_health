@@ -136,7 +136,7 @@ function renderRules() {
     const latePeriodControls = definition.id === "period_late_inquiry" ? `
       ${field(`${definition.id}-start-day`, "后段询问起始日", `<input id="${definition.id}-start-day" type="number" min="4" max="30" step="1" data-rule="${definition.id}" data-path="start_day" value="${rule.start_day}" />`, "默认 D4；与 D1–D3 每日关怀互斥。")}
       ${field(`${definition.id}-probability`, "每日随机概率（0–1）", `<input id="${definition.id}-probability" type="number" min="0" max="1" step="0.05" data-rule="${definition.id}" data-path="probability" value="${rule.probability}" />`, "默认 0.5（50%）；每天按经期开始事件和日期生成固定随机结果，轮询不会重抽。")}
-      ${field(`${definition.id}-cooldown`, "两次询问冷却（天）", `<input id="${definition.id}-cooldown" type="number" min="1" max="30" step="1" data-rule="${definition.id}" data-path="cooldown_days" value="${rule.cooldown_days}" />`, "默认 1 天；冷却内选中的机会会跳过，不顺延。")}
+      <p>第 6–8 天每天最多询问一次，无跨日冷却。</p>
       ${field(`${definition.id}-observation-window`, "最长观察窗（周期日）", `<input id="${definition.id}-observation-window" type="number" min="4" max="60" step="1" data-rule="${definition.id}" data-path="observation_window_days" value="${rule.observation_window_days}" />`, "默认到 D14；超过后暂停询问，等待 OPPO 明确结束记录。")}
     ` : "";
     return `<article class="rule-card" data-rule-card="${definition.id}">

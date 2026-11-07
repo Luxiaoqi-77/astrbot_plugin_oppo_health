@@ -143,6 +143,12 @@ def wake_due(snapshot, now, minutes=60):
     return record['wake_at'] + dt.timedelta(minutes=minutes)
 
 
+# 2026-10-18（主人要求）：到点时间往窗口前段挪。原实现从 start 一直抽到 21:00，
+# 抽到 20:19 这种晚点只剩 41 分钟，再叠加“30 分钟内说过话就不发”和任意一次重启，
+# 几乎必然整天作废（10-18 实证）。留 30 分钟尾巴，正好够等到一次“30 分钟静默”。
+ACTIVITY_DUE_TAIL = dt.timedelta(minutes=30)
+
+
 def new_activity_due(now, sleep_due=None, chooser=random.randint):
     start = now.replace(hour=14, minute=0, second=0, microsecond=0)
     end = now.replace(hour=21, minute=0, second=0, microsecond=0)
@@ -151,7 +157,12 @@ def new_activity_due(now, sleep_due=None, chooser=random.randint):
         start = max(start, sleep_due + dt.timedelta(hours=2))
     if start >= end:
         return None
-    return (start + dt.timedelta(seconds=chooser(0, max(0, int((end-start).total_seconds()) - 1)))).isoformat()
+    latest = end - ACTIVITY_DUE_TAIL
+    if latest < start:
+        # start 已被推得很晚（例如睡醒后 +2h），没有缓冲空间，只能贴着 start。
+        latest = start
+    span = max(0, int((latest - start).total_seconds()))
+    return (start + dt.timedelta(seconds=chooser(0, span) if span else 0)).isoformat()
 
 
 def choose_sleep_care(record_id, wake_time, rng=random):

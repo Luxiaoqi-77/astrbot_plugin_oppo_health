@@ -364,3 +364,57 @@ class CareIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _complete_metrics(capture, actual_dates):
+    """Fill the month-level completeness fields `period_flow` requires.
+
+    `period_flow._month_calendar()` 要求 classified == 全部日期 == actual ∪ 非经期，
+    且预测日期必须落在非经期集合里，所以这里按 actual 反推非经期。
+    """
+    from datetime import date
+    metrics = capture["pages"]["cycle_calendar"]["data"]["metrics"]
+    every = [date(2026, 10, day).isoformat() for day in range(1, 32)]
+    actual = set(actual_dates)
+    metrics.update(
+        period_dates=sorted(actual),
+        known_non_period_dates=[day for day in every if day not in actual],
+        classified_dates=every,
+        classification_complete=True,
+        calendar_coverage="31/31",
+        classification_coverage="31/31",
+    )
+    return capture
+
+
+class StartedCycleCancelsForecastTests(unittest.TestCase):
+    """2026-10-28：本周期实际开始（D1–D3）后不再产同一周期的预测事实。"""
+
+    def test_forecast_pointing_at_this_cycle_is_dropped_when_period_already_started(self):
+        config = _config("predicted_period_lead")
+        # 实际经期从 10-08 开始，今天是第 2 天；预测仍写着 10-12（本周期内）。
+        capture = _capture(
+            predicted_dates=["2026-10-12"],
+            actual_dates=["2026-10-08", "2026-10-09"],
+            observed_at="2026-10-09T08:00:00+08:00",
+        )
+        capture = _complete_metrics(capture, ["2026-10-08", "2026-10-09"])
+        facts, _contexts, _statuses = integration.facts_from_capture(
+            capture, config, NOW, requested_fields=["cycle_calendar"]
+        )
+        self.assertNotIn("predicted_period", facts)
+
+    def test_next_cycle_forecast_survives(self):
+        config = _config("predicted_period_lead")
+        capture = _capture(
+            predicted_dates=["2026-11-05"],
+            actual_dates=["2026-10-08", "2026-10-09"],
+            observed_at="2026-10-09T08:00:00+08:00",
+        )
+        capture = _complete_metrics(capture, ["2026-10-08", "2026-10-09"])
+        facts, _contexts, _statuses = integration.facts_from_capture(
+            capture, config, NOW, requested_fields=["cycle_calendar"]
+        )
+        self.assertEqual(
+            facts["predicted_period"][0]["predicted_start_date"], "2026-11-05"
+        )

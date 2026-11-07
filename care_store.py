@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta
 import os
 from pathlib import Path
 import tempfile
@@ -171,7 +172,9 @@ class CareRepository:
         self.config_path = self.directory / "care-rules.json"
         self.state_path = self.directory / "scheduler-state.json"
         self.wellness_state_path = self.directory / "wellness-runtime.json"
+        self.wellness_history_path = self.directory / "wellness-history.json"
         self.period_state_path = self.directory / "period-runtime.json"
+        self.activation_path = self.directory / "activation.json"
 
     def _ensure_directory(self) -> None:
         try:
@@ -305,6 +308,107 @@ class CareRepository:
             raise CareStorageError("wellness runtime state is invalid") from exc
         with self._lock:
             self._atomic_write(self.wellness_state_path, normalized)
+
+    def load_wellness_history(self) -> list[dict[str, Any]]:
+        """Read the separate bounded evaluation history; never infer past samples."""
+        with self._lock:
+            raw = self._read_json(self.wellness_history_path)
+            if raw is None:
+                return []
+            if (not isinstance(raw, dict) or raw.get("schema_version") != 1
+                    or not isinstance(raw.get("entries"), list)
+                    or len(raw["entries"]) > 2048):
+                raise CareStorageError("wellness history is invalid")
+            for row in raw["entries"]:
+                if not isinstance(row, dict):
+                    raise CareStorageError("wellness history entry is invalid")
+                try:
+                    checked = datetime.fromisoformat(row["checked_at"])
+                    if checked.tzinfo is None:
+                        raise ValueError("missing timezone")
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise CareStorageError("wellness history timestamp is invalid") from exc
+            return raw["entries"]
+
+    def append_wellness_history(
+        self, checked_at, evaluation, state, rule, decision, candidate_created=False
+    ) -> None:
+        """Append evaluation metadata without scores, captures or conversation text.
+
+        Keep at most 30 days / 2048 evaluations / 900 KB, whichever is smaller.
+        Repeated reads are recorded as duplicates, never as independent samples.
+        This file is diagnostic only and does not drive streaks or delivery.
+        """
+        if not isinstance(checked_at, datetime) or checked_at.tzinfo is None:
+            raise CareStorageError("wellness history requires an aware timestamp")
+        row = {
+            "checked_at": checked_at.isoformat(),
+            "measured_at": evaluation.get("measured_at"),
+            "observed_at": evaluation.get("observed_at"),
+            "category": evaluation.get("category"),
+            "evaluation_state": evaluation.get("status"),
+            "evaluation_reason": evaluation.get("reason_code"),
+            "low_confirmed": evaluation.get("low_confirmed") is True,
+            "low_started_at": state.get("low_started_at"),
+            "low_sample_count": state.get("low_sample_count"),
+            "confirmation_minutes": rule.get("confirmation_minutes"),
+            "minimum_independent_samples": rule.get("minimum_independent_samples"),
+            "maximum_sample_age_minutes": rule.get("maximum_sample_age_minutes"),
+            "decision": decision,
+            "candidate_created": candidate_created is True,
+        }
+        with self._lock:
+            entries = self.load_wellness_history()
+            cutoff = checked_at - timedelta(days=30)
+            entries = [item for item in entries
+                       if datetime.fromisoformat(item["checked_at"]) >= cutoff]
+            entries.append(row)
+            entries = entries[-2048:]
+            payload = {"schema_version": 1, "entries": entries}
+            while len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > 900_000:
+                entries.pop(0)
+            self._atomic_write(self.wellness_history_path, payload)
+
+    def load_activation(self) -> str | None:
+        """Return the first-activation timestamp, if it was ever persisted.
+
+        2026-10-28：``main.py`` 原来把“插件启用时刻”当成每次进程启动的时刻，
+        于是当天 09:00 之后只要重启一次，当天那条 09:00 的关怀就按“不补发历史”
+        被永久跳过（主人当天就撞上了这个）。这里把首次启用时刻单独存盘，重启沿用。
+        """
+        with self._lock:
+            raw = self._read_json(self.activation_path)
+        if raw is None:
+            return None
+        if (not isinstance(raw, dict) or set(raw) != {"schema_version", "activated_at"}
+                or raw.get("schema_version") != 1 or isinstance(raw.get("schema_version"), bool)
+                or not isinstance(raw.get("activated_at"), str)):
+            raise CareStorageError("activation state is invalid")
+        from datetime import datetime
+
+        try:
+            parsed = datetime.fromisoformat(raw["activated_at"].replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise CareStorageError("activation state is invalid") from exc
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise CareStorageError("activation state is invalid")
+        return raw["activated_at"]
+
+    def save_activation(self, activated_at: str) -> None:
+        """Persist the first-activation timestamp (idempotent, owner-only)."""
+        from datetime import datetime
+
+        try:
+            parsed = datetime.fromisoformat(str(activated_at).replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise CareStorageError("activation state is invalid") from exc
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise CareStorageError("activation state is invalid")
+        with self._lock:
+            self._atomic_write(
+                self.activation_path,
+                {"schema_version": 1, "activated_at": parsed.isoformat()},
+            )
 
     def load_period_state(self) -> dict[str, Any]:
         """Load score-free local inquiry/confirmation metadata."""

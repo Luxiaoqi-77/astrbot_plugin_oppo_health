@@ -160,3 +160,10 @@ node --check pages/care/care.js
 - 规则数量勘误：默认配置为 **8 条**（`predicted_period_lead`、`confirmed_period_start`、`confirmed_period_end`、
   `post_period_care`、`period_late_inquiry`、`weight_date_linked`、`wellness_low_state`、`sunlight_evening`），
   **全部默认关闭**，需按需逐条开启。
+
+
+## 2026-11-07 代码更新
+
+近期关怀调度、数据新鲜度、来源选题轮换与判定历史相关代码和回归测试。运行数据与个人配置由部署环境维护。
+
+本次 tag：`snapshot-2026-11-07`。配置中的示例账号需替换成本地目标账号。

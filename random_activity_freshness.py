@@ -13,20 +13,20 @@ def current_random_activity_snapshot(
     now: datetime,
     *,
     fetch_max_age: timedelta = timedelta(minutes=5),
-    step_max_age: timedelta = timedelta(minutes=15),
+    step_max_age: timedelta = timedelta(days=1),
 ) -> tuple[dict[str, Any] | None, bool]:
-    """Return a recent snapshot and whether its step aggregate is current.
+    """Return a recent fetch and whether its same-day step aggregate is usable.
 
     The collector fetch time describes when the response was observed. The
     step ``measured_at`` timestamp describes the last contributing sample.
-    They are validated separately so a new fetch cannot make an old sample
-    appear newly measured.
+    Same-day steps are an approximate cumulative reference, not a live value.
+    A new fetch never changes the measurement timestamp.
 
     Args:
         value: Snapshot returned by the collector for the current day.
         now: Current timezone-aware local time.
         fetch_max_age: Maximum age of the completed collector read.
-        step_max_age: Maximum age of the latest step sample.
+        step_max_age: Maximum age of the same-day cumulative reference.
 
     Returns:
         A defensive copy with stale steps removed, plus whether steps remain.
@@ -85,3 +85,16 @@ def current_random_activity_snapshot(
         metrics.pop("steps", None)
         return current, False
     return current, True
+
+
+def step_band(total):
+    """Four user-selected bands for approximate same-day activity care."""
+    if type(total) not in (int, float) or not math.isfinite(total) or total < 0:
+        return None
+    if total < 1000:
+        return "少于1000步"
+    if total < 5000:
+        return "1000至不足5000步"
+    if total < 10000:
+        return "5000至不足10000步"
+    return "10000步及以上"

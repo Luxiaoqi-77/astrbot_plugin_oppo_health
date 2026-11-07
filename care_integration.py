@@ -63,6 +63,74 @@ def enabled_capture_fields(config: object) -> list[str]:
     return fields
 
 
+_VARY_HINT = (
+    "以上只是方向和必须说到的要点，不是台词：每次换一种说法、换一个切入角度，"
+    "别重复你用过的句子，也别每次都是同一个句式。"
+)
+
+
+_PERIOD_DAY_GUIDANCE = {
+    1: (
+        "她今天在经期第一天。本轮侧重【她此刻具体的身体感受】。"
+        "从肚子疼、腰酸等具体不适里挑一个自然问问，听她怎么说，再顺着她说的感受接话；"
+        "不要连续盘问多个症状。她近期已经说过的情况直接接住，不重复问，"
+        "不预设她一定疼痛或难受。只在聊天里表达关心，不询问她需要什么照顾，"
+        "不提出代办、送东西、揉肚子或到场陪护等实际帮忙，不主动指导用药。"
+        "这一轮要有具体的身体关心，不能只落在泛泛的休息、偷懒或陪伴上。"
+    ),
+    2: (
+        "她今天在经期第二天。本轮侧重【心情、烦心事和想被怎样陪着】。"
+        "优先接她最近提过的一件烦心事或压力；没有具体线索时，轻轻问她今天有没有什么想吐槽的，"
+        "让她愿意说就说，也可以聊点别的。倾听和接话比给解决办法更重要。"
+        "不要照搬第一天的疼痛询问，也不默认她因为经期就情绪不好或敏感；"
+        "不要把话题又收回到累不累、休息和偷懒上。她若主动说身体不舒服，先回应她当下的需要。"
+    ),
+    3: (
+        "她今天在经期第三天。本轮侧重【她今天想吃什么、做点什么，让日常过得有点盼头】。"
+        "结合她的喜好和最近聊天，从一顿想吃的饭、一部想看的作品、一个轻松的小安排里只挑一件，"
+        "自然和她商量，让她自己选；不要列清单，也不要为了关心给她增加任务。"
+        "不再用有没有缓过来、比昨天好点没作为开场或主线，也不要以多休息、多偷懒收尾。"
+        "不假定第三天就已经恢复，不催运动或出门；她若仍不舒服或有烦心事，先接住当下情况，"
+        "不强行转成开心话题。"
+    ),
+}
+
+
+def _period_day_guidance(day_number: object) -> str:
+    """Per-day care guidance for the first three days of a period."""
+    try:
+        number = int(day_number)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        number = 3
+    return _PERIOD_DAY_GUIDANCE.get(number, _PERIOD_DAY_GUIDANCE[3])
+
+
+_PREDICTED_LEAD_GUIDANCE = {
+    3: (
+        "她这次经期大概还有三天。提醒她提前把东西备好：卫生用品（卫生巾或月经碟都行）、"
+        "月经碟要提前消毒、止痛药（布洛芬）备一盒在顺手的地方。"
+        "像顺口嘱咐一句，别列清单、别说教；同时自然问一句有没有要来迹象。"
+    ),
+    2: (
+        "她这次经期大概还有两天。问一句东西备好了没——卫生用品、月经碟消毒了没、"
+        "止痛药有没有；语气随意，别追问，也别重复说教。"
+    ),
+    1: (
+        "她这次经期大概明天就到。说句放轻松，别紧张，"
+        "顺口提一句东西都备好了就不用慌；语气轻一点，不要写成叮嘱清单。"
+    ),
+}
+
+
+def _predicted_lead_guidance(lead_days: object) -> str:
+    """Per-stage guidance for the three-day advance notice."""
+    try:
+        number = int(lead_days)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        number = 1
+    return _PREDICTED_LEAD_GUIDANCE.get(number, _PREDICTED_LEAD_GUIDANCE[1])
+
+
 def _valid_date(value: object) -> str | None:
     if not isinstance(value, str):
         return None
@@ -233,6 +301,17 @@ def facts_from_capture(
                 item for item in _prediction_starts(predicted)
                 if date.fromisoformat(item) >= local_today
             ]
+            # 2026-10-28：本机 Calendar 的实际日期簇已确认本周期开始（D1–D3）时，
+            # 属于这一周期的预测就算还没被 OPPO 重算，也不能再当"未来经期预告"
+            # 发出去（主人 10-28 实际开始，预测还写着 10-31）。这里把开始日
+            # +14 天以内的预测全部过滤掉，等下一个周期自然恢复。
+            active_start_fact = start_care_fact(calendar_months, local_today)
+            if active_start_fact is not None:
+                active_start = date.fromisoformat(active_start_fact["event_date"])
+                future_starts = [
+                    item for item in future_starts
+                    if date.fromisoformat(item) > active_start + timedelta(days=14)
+                ]
             if future_starts:
                 start_date = date.fromisoformat(future_starts[0])
                 max_lead = predicted_rule.get("lead_days", 3)
@@ -251,9 +330,7 @@ def facts_from_capture(
                     }
                     stage_facts.append(fact)
                     contexts[event_key("predicted_period_lead", event_id)] = (
-                        f"OPPO 预测经期还有 {lead_days} 天。请温和提醒，并自然问一句是否已经来。"
-                        "不要把预测当作实际开始；是否记录由本人手动完成，机器人只读同步、不修改记录。"
-                        "不要在关怀话术里复述这些限制。"
+                        "（背景，不要复述）" + _predicted_lead_guidance(lead_days) + _VARY_HINT
                     )
                 if stage_facts:
                     facts["predicted_period"] = stage_facts
@@ -338,8 +415,7 @@ def facts_from_capture(
                             "stage": day_number,
                         })
                         contexts[event_key(source, stage_id)] = (
-                            f"OPPO Calendar 的完整实际 Period 连续日期簇从记录日期开始；"
-                            f"今天是第 {day_number} 天。请用温和、不诊断的语气简短关心。"
+                            "（背景，不要复述）" + _period_day_guidance(day_number) + _VARY_HINT
                         )
                         continue
 
@@ -366,8 +442,7 @@ def facts_from_capture(
                         }
                         collected.append(fact)
                         contexts[event_key(source, stage_id)] = (
-                            f"OPPO 健康应用明确记录了经期开始；今天是第 {day_number} 天。"
-                            "请用温和、不诊断的语气简短关心。"
+                            "（背景，不要复述）" + _period_day_guidance(day_number) + _VARY_HINT
                         )
                     elif happened_date == local_today and within_current_send_day:
                         fact = {
@@ -378,8 +453,9 @@ def facts_from_capture(
                         }
                         collected.append(fact)
                         contexts[event_key(source, event_id.strip())] = (
-                            f"{topic}，时间为 {occurred_at}。"
-                            "请用温和、不诊断的语气简短关心。"
+                            f"（背景，不要复述）{topic}。"
+                            "用平常说话的方式自然关心一句；不要说「看到记录」「检测到」，"
+                            "不要说教或给医嘱。"
                         )
                     else:
                         period_rule_reasons[source] = "只对当天明确记录的结束事件安排一次关怀"
@@ -399,8 +475,12 @@ def facts_from_capture(
                         and post_fact.get("cycle_id") not in postcare_cycles):
                     facts["post_period_care"] = [post_fact]
                     contexts[event_key("post_period_care", post_fact["event_id"])] = (
-                        "本人已确认这次经期结束，且确认后的只读 Calendar 同步保留了实际日期簇末日。"
-                        "请用温和、不诊断的语气简短关心；不要提及或修改 OPPO 记录。"
+                        "（背景，不要复述）她这次经期刚结束，身体还在恢复。"
+                        "先跟她说句辛苦了；提醒她这几天多吃点有营养的补一补能量、"
+                        "多歇一会儿别硬撑。也可以顺手分享一点有意思的女性生理小知识"
+                        "（比如经期结束后身体怎么恢复、为什么会掉铁），"
+                        "说得像聊天、不要科普腔，也不要说「看到记录」「检测到」或给医嘱。"
+                        + _VARY_HINT
                     )
 
         cycle_date = period or (max(predicted + actual) if predicted or actual else None)
@@ -580,8 +660,9 @@ def facts_from_capture(
                             )
                             facts["period_late_inquiry"] = [fact]
                             contexts[event_key("period_late_inquiry", fact["event_id"])] = (
-                                "请只问本人这次经期是否已经结束；不要推断结束日期，不把预测日期当成结束，"
-                                "不要把引用、否定或其他事情结束的话识别为确认。"
+                                "（背景，不要复述）她已经来了一阵子。自然地问问量还多不多、"
+                                "是不是快结束了；顺口提一句这阵子先别急着玩小玩具，等彻底干净再说，"
+                                "关心身体、别像在交代禁忌。" + _VARY_HINT
                             )
                             late_status.update(
                                 evaluation_state="candidate",
