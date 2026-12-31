@@ -92,6 +92,7 @@ class PluginEntryTests(unittest.IsolatedAsyncioTestCase):
         care = _module(
             "oppo_health_candidate.care_logic",
             choose_sleep_care=lambda *_args: {"record_id": "synthetic", "selected": False, "delay_minutes": 90, "due_at": None},
+            device_wake_clears_goodnight=lambda *_args: False,
             due_kind=lambda *_args: None,
             explicit_goodnight_message=lambda *_args, **_kwargs: False,
             legacy_dispatch_skip_reason=lambda *_args: None,

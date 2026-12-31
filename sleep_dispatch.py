@@ -19,6 +19,7 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 MAX_SNAPSHOT_AGE = timedelta(minutes=20)
 STABILITY_WINDOW = timedelta(minutes=15)
 LATE_GRACE = timedelta(minutes=30)
+SLEEP_CHAT_WINDOW = timedelta(hours=2)
 RETRY_COOLDOWN = timedelta(minutes=5)
 MAX_ATTEMPTS = 2  # one original send plus at most one known-not-sent retry
 LEDGER_RETENTION_DAYS = 30
@@ -973,6 +974,20 @@ def record_chat_wake(
     return True
 
 
+def sleep_chat_window_open(wake_received_at: datetime, now: datetime) -> bool:
+    """Measure the grace period from verified wake, including afternoon wakeups."""
+    return timedelta(0) <= now - wake_received_at < SLEEP_CHAT_WINDOW
+
+
+def sleep_chat_topic(text: str) -> bool:
+    """Recognize an inbound message about waking up or the sleep just ended."""
+    return bool(re.search(
+        r"刚(?:刚)?(?:才)?(?:睡醒|醒|起床|起来)|睡醒[了啦]|起床[了啦]|"
+        r"昨晚.{0,12}(?:睡|休息|做梦)|(?:睡得|睡眠|补觉|没睡好|没睡够|睡够了|睡了.{0,8}小时)",
+        text,
+    ))
+
+
 def claim_chat_reply(
     ledger: dict[str, Any],
     event_hash: str,
@@ -999,6 +1014,8 @@ def claim_chat_reply(
     wake = _as_time(flow["wake_received_at"], "wake_received_at")
     if event_hash == flow["wake_event_hash"] or received_at < wake:
         return False, "wake_event_or_older"
+    if not sleep_chat_window_open(wake, now):
+        return False, "sleep_chat_window_expired"
     if (
         event_hash == flow["checked_event_hash"]
         and flow["reason"] in RETRYABLE_PRECHECK_REASONS
@@ -1107,6 +1124,8 @@ def reserve_chat_attempt(
         return False, "claim_already_consumed"
     flow["reason"] = "snapshot_invalid"
     wake_anchor = _as_time(flow["wake_received_at"], "wake_received_at")
+    if not sleep_chat_window_open(wake_anchor, now):
+        return False, "sleep_chat_window_expired"
     fetched = _as_time(candidate.get("fetched_at"), "fetched_at")
     wake = _as_time(candidate.get("device_wake_at"), "device_wake_at")
     modified = _as_time(candidate.get("source_modified_at"), "source_modified_at")

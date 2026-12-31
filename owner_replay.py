@@ -77,6 +77,34 @@ async def replay_once(plugin):
                             token_usage=0,
                         )
                 uid = int(plugin.umo.rsplit(":", 2)[2])
+                message = [{"type": "text", "data": {"text": job["text"]}}]
+                if job.get("image_file"):
+                    message.append({"type": "image", "data": {"file": job["image_file"]}})
+                if "original_image_message_id" in job:
+                    image_id = int(job["original_image_message_id"])
+                    try:
+                        original = await platform.get_client().call_action(
+                            "get_msg", message_id=image_id
+                        )
+                        sender = original.get("sender") or {}
+                        images = [
+                            part for part in original.get("message", [])
+                            if part.get("type") == "image"
+                        ]
+                        if (
+                            str(original.get("message_id")) != str(image_id)
+                            or str(sender.get("user_id")) != str(uid)
+                            or original.get("message_type") != "private"
+                            or len(images) != 1
+                        ):
+                            raise ValueError("Original QQ image did not match")
+                        message.append(images[0])
+                    except Exception as exc:
+                        job["status"] = "skipped_original_image_unavailable"
+                        job["error_type"] = type(exc).__name__
+                        path.write_text(json.dumps(job, ensure_ascii=False, indent=2) + "\n")
+                        logger.warning("[oppo_health] Owner requested one-off reply: status=%s", job["status"])
+                        return
                 event = Event.from_payload(
                     dict(
                         post_type="message",
@@ -87,7 +115,7 @@ async def replay_once(plugin):
                         user_id=uid,
                         time=int(time.time()),
                         font=0,
-                        message=[{"type": "text", "data": {"text": job["text"]}}],
+                        message=message,
                         raw_message=job["text"],
                         sender={"user_id": uid, "nickname": "主人授权重新回复"},
                         _owner_requested_replay=True,

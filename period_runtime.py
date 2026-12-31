@@ -170,10 +170,12 @@ def reserve_inquiry(state: object, fact: object, now: datetime) -> tuple[dict[st
     existing_confirmation = normalized.get("confirmation")
     if isinstance(existing_confirmation, dict) and existing_confirmation.get("cycle_id") == identity:
         return normalized, False
-    if any(row["event_id"] == event_id or (
-        row["cycle_id"] == identity and row["date"] == inquiry_date
-    ) for row in normalized["inquiries"]):
-        return normalized, False
+    for row in normalized["inquiries"]:
+        if row["event_id"] == event_id:
+            # 同一条预占再次出现视为幂等：只要还没真正发出，就保留重试机会。
+            return normalized, row.get("status") == "reserved"
+        if row["cycle_id"] == identity and row["date"] == inquiry_date:
+            return normalized, False
     normalized["active_cycle"] = {
         "cycle_id": identity,
         "start_date": start_date,

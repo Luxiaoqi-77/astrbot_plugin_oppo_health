@@ -134,18 +134,58 @@ async def test_hook_error_keeps_history(installed, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_new_provider_allowed():
+@pytest.mark.parametrize(
+    ("base", "expected_host", "loopback_http"),
+    [
+        ("https://new-provider.example/v1", "new-provider.example", False),
+        ("http://127.0.0.1:3425/v1", "127.0.0.1", True),
+        ("http://remote.example:3425/v1", None, False),
+        ("http://user@127.0.0.1:3425/v1", None, False),
+        ("http://127.0.0.1:bad/v1", None, False),
+        (None, None, False),
+    ],
+)
+async def test_new_provider_allowed(base, expected_host, loopback_http):
     ctx = SimpleNamespace(
         get_using_provider_async=AsyncMock(
             return_value=SimpleNamespace(
-                provider_config={"api_base": "https://new-provider.example/v1"}
+                provider_config={"api_base": base}
             )
         )
     )
     result = await OrdinaryHealthAPI.preflight_local_health_care(
         context=ctx, private_session_umo="test", approved_provider_hosts=()
     )
-    assert result["host_approved"] and result["health_context_to_model_enabled"]
+    assert result["resolved_provider_host"] == expected_host
+    assert result["health_context_to_model_enabled"] is bool(expected_host)
+    assert result.get("loopback_http", False) is loopback_http
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base", "request_host", "expected"),
+    [
+        ("http://127.0.0.1:3425/v1", None, True),
+        ("http://127.0.0.1:3425/v1", "other.example", False),
+        ("https://provider.example/v1", "provider.example", True),
+        ("https://provider.example/v1", None, False),
+        ("http://remote.example/v1", None, False),
+    ],
+)
+async def test_request_route_preflight(base, request_host, expected):
+    from data.plugins.oppo_health.main import OPPOHealth
+
+    plugin = object.__new__(OPPOHealth)
+    plugin.umo = "test:FriendMessage:1"
+    plugin.approved_provider_hosts = ()
+    plugin._care_privacy_status = {}
+    plugin.health_ai_core_api = OrdinaryHealthAPI()
+    plugin.context = SimpleNamespace(
+        get_using_provider_async=AsyncMock(
+            return_value=SimpleNamespace(provider_config={"api_base": base})
+        )
+    )
+    assert await plugin._request_route_preflight(request_host) is expected
 
 
 def test_session_and_tool():

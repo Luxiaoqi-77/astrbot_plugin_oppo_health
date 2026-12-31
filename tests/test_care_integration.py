@@ -83,7 +83,7 @@ class CareIntegrationTests(unittest.TestCase):
             ["wellness_home", "sun_exposure"],
         )
 
-    def test_prediction_uses_actual_prediction_labels_and_month_stable_event_id(self):
+    def test_prediction_reuses_scheduled_ids_across_small_date_shifts(self):
         config = _config("predicted_period_lead")
         capture = _capture(predicted_dates=["2026-10-12", "2026-10-13", "2026-10-14"])
         facts, contexts, statuses = integration.facts_from_capture(capture, config, NOW)
@@ -91,14 +91,44 @@ class CareIntegrationTests(unittest.TestCase):
         prediction = facts["predicted_period"][0]
         self.assertEqual(prediction["kind"], "prediction")
         self.assertEqual(prediction["predicted_start_date"], "2026-10-12")
-        self.assertEqual(prediction["event_id"], "cycle-month:2026-10:predicted:D-3")
+        self.assertEqual(prediction["event_id"], "cycle-forecast:2026-10-12:predicted:D-3")
         self.assertEqual([item["lead_days"] for item in facts["predicted_period"]], [3, 2, 1])
-        self.assertIn("预测，不代表经期已经开始", contexts[next(iter(contexts))])
+        self.assertIn("发给她的话里要说出‘月经’", contexts[next(iter(contexts))])
+        state = care_scheduler.reconcile_jobs(config, facts, None, NOW)
         updated, _contexts, _statuses = integration.facts_from_capture(
-            _capture(predicted_dates=["2026-10-14", "2026-10-15"]), config, NOW
+            _capture(predicted_dates=["2026-10-14", "2026-10-15"]), config, NOW,
+            prediction_jobs=state["jobs"],
         )
         self.assertEqual(updated["predicted_period"][0]["event_id"], prediction["event_id"])
         self.assertEqual(statuses[0]["data_date"], "2026-10-12")
+
+    def test_prediction_legacy_key_only_applies_to_nearby_forecast(self):
+        config = _config("predicted_period_lead")
+        legacy_id = "cycle-month:2026-11:predicted:D-1"
+        legacy_key = integration.event_key("predicted_period_lead", legacy_id)
+        state = None
+        for day, forecast in ((2, 3), (29, 30)):
+            now = NOW.replace(month=11, day=day)
+            capture = _capture(predicted_dates=[f"2026-11-{forecast:02}"], observed_at=now.isoformat())
+            capture["pages"]["cycle_calendar"]["data"]["period"] = "2026-11"
+            if state is None:
+                state = {"schema_version": 1, "attempts": [], "jobs": {
+                    legacy_key: {"rule_id": "predicted_period_lead", "state": "handed_off",
+                                 "target_date": "2026-11-02"},
+                }}
+            facts, contexts, _statuses = integration.facts_from_capture(
+                capture, config, now, prediction_jobs=state["jobs"],
+            )
+            state = care_scheduler.reconcile_jobs(config, facts, state, now)
+            if day == 2:
+                self.assertEqual(list(contexts), [legacy_key])
+                self.assertEqual(len(state["jobs"]), 1)
+            else:
+                new_key = next(iter(contexts))
+                self.assertNotEqual(new_key, legacy_key)
+                self.assertEqual(state["jobs"][new_key]["target_date"], "2026-11-29")
+                self.assertEqual(state["jobs"][new_key]["state"], "pending")
+                self.assertEqual(state["jobs"][legacy_key]["state"], "handed_off")
 
     def test_actual_day_markers_do_not_infer_start_or_end(self):
         config = _config("confirmed_period_start", "confirmed_period_end", "period_late_inquiry")
@@ -403,6 +433,20 @@ class StartedCycleCancelsForecastTests(unittest.TestCase):
             capture, config, NOW, requested_fields=["cycle_calendar"]
         )
         self.assertNotIn("predicted_period", facts)
+
+    def test_day_four_suppresses_forecast_without_start_care(self):
+        actual = [f"2026-10-{day:02}" for day in range(8, 12)]
+        now = NOW.replace(day=11)
+        capture = _complete_metrics(
+            _capture(predicted_dates=["2026-10-12"], observed_at=now.isoformat()),
+            actual,
+        )
+        facts, _contexts, _statuses = integration.facts_from_capture(
+            capture, _config("predicted_period_lead", "confirmed_period_start"),
+            now, requested_fields=["cycle_calendar"],
+        )
+        self.assertNotIn("predicted_period", facts)
+        self.assertNotIn("confirmed_period_start", facts)
 
     def test_next_cycle_forecast_survives(self):
         config = _config("predicted_period_lead")

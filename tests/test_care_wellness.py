@@ -50,6 +50,75 @@ def capture(at, *, score=20, category="Slow down", point_time=None, data_date=No
 
 
 class WellnessCareTests(unittest.TestCase):
+    def test_candidate_window_uses_measurement_expiry_even_after_nine(self):
+        rule = configured_rule()
+        for measured in (START, START.replace(hour=20, minute=59), START.replace(hour=23)):
+            with self.subTest(measured=measured):
+                now = measured + timedelta(minutes=2)
+                state = care_wellness.empty_runtime_state()
+                state["current_episode_id"] = "episode"
+                sample = care_wellness.WellnessSample(
+                    sample_id="sample", score=20, category="Slow down",
+                    measured_at=measured, updated_at=now, data_date=measured.date(),
+                    quality="可用", completeness="完整",
+                )
+                _, fact, _ = care_wellness.weekly_candidate(
+                    state, sample, {"low_confirmed": True}, rule, now
+                )
+                self.assertEqual(
+                    fact["candidate_window_end"],
+                    (measured + timedelta(minutes=30)).isoformat(),
+                )
+
+    def test_excellent_requires_sustained_independent_points_and_fresh_category(self):
+        rule = configured_rule("slow_down_category")
+        rule["confirmation_minutes"] = 30
+        first = START.replace(hour=22)
+        state = care_wellness.empty_runtime_state()
+
+        for minutes, category, point_time in (
+            (0, "Good", None),
+            (5, "Excellent", None),
+            (15, "Excellent", "22:05"),
+            (20, "Good", None),
+            (25, "Excellent", None),
+            (54, "Excellent", None),
+        ):
+            now = first + timedelta(minutes=minutes)
+            state, evaluation, sample = care_wellness.evaluate_capture(
+                capture(now, category=category, point_time=point_time),
+                rule, state, now, excellent=True,
+            )
+            self.assertFalse(evaluation["low_confirmed"])
+
+        now = first + timedelta(minutes=55)
+        state, evaluation, sample = care_wellness.evaluate_capture(
+            capture(now, category="状态优秀"), rule, state, now, excellent=True,
+        )
+        state, fact, _ = care_wellness.weekly_candidate(
+            state, sample, evaluation, rule, now, excellent=True,
+        )
+        self.assertEqual(fact["kind"], "sustained_excellent_state")
+        self.assertEqual(state["last_reminder_episode_id"], state["current_episode_id"])
+        next_at = now + timedelta(minutes=1)
+        _, recheck, _ = care_wellness.evaluate_capture(
+            capture(now, category="Excellent"), rule, state, next_at, excellent=True,
+        )
+        self.assertTrue(recheck["low_confirmed"])
+        _, recheck, _ = care_wellness.evaluate_capture(
+            capture(next_at, category="Good"), rule, state, next_at, excellent=True,
+        )
+        self.assertFalse(recheck["low_confirmed"])
+
+    def test_old_and_new_runtime_shapes_load_without_mixing_positive_and_low_state(self):
+        old = care_wellness.empty_runtime_state()
+        self.assertEqual(care_wellness.validate_runtime_state(old), old)
+        excellent = care_wellness.empty_runtime_state()
+        excellent["low_sample_count"] = 2
+        runtime = care_wellness.validate_runtime_state({**old, "excellent": excellent})
+        self.assertEqual(runtime["low_sample_count"], 0)
+        self.assertEqual(runtime["excellent"]["low_sample_count"], 2)
+
     def test_default_closed_and_missing_confirmation_parameters_pause(self):
         rule = care_rules.default_config()["rules"]["wellness_low_state"]
         now = START

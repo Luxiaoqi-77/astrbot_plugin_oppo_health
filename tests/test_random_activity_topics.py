@@ -87,6 +87,24 @@ def test_oxygen_rotates_after_heart_when_steps_unavailable():
     assert topics.choose_topic(filtered, ledger_with(), NOW) == "blood_oxygen"
 
 
+@pytest.mark.parametrize("age, expected", [
+    (timedelta(hours=1, minutes=27), "blood_oxygen"),
+    (timedelta(hours=3), "blood_oxygen"),
+    (timedelta(hours=3, seconds=1), None),
+    (timedelta(hours=8, minutes=26), None),
+])
+def test_activity_oxygen_uses_measurement_age(age, expected):
+    source = snapshot()
+    source["metrics"].pop("steps")
+    source["metrics"].pop("heart_rate")
+    source["metrics"]["blood_oxygen"]["measured_at"] = (NOW - age).isoformat()
+
+    cloud, _ = current_cloud_snapshot(source, NOW)
+    filtered, _ = current_random_activity_snapshot(cloud, NOW)
+    assert "blood_oxygen" in cloud["metrics"]
+    assert topics.choose_topic(filtered, ledger_with(), NOW) == expected
+
+
 def test_least_recent_of_three_valid_sources():
     ledger = ledger_with("heart_rate")
     day = NOW - timedelta(days=2)

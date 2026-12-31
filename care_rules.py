@@ -298,16 +298,6 @@ def validate_config(payload: object) -> dict[str, Any]:
                 low, recovery = rule["low_score_threshold"], rule["recovery_score_threshold"]
                 if low is not None and recovery is not None and recovery <= low:
                     raise ValueError("wellness recovery threshold must exceed the low threshold")
-            cooldown_minutes = rule["repeat_cooldown_minutes"]
-            if cooldown_minutes is not None:
-                window_start = _clock_minutes(send_window["start"], "send_window.start")
-                window_end = _clock_minutes(send_window["end"], "send_window.end")
-                window_minutes = window_end - window_start
-                if cooldown_minutes >= window_minutes:
-                    raise ValueError("wellness cooldown must be shorter than its daily send window")
-                average_cooldown_window = cooldown_minutes - cooldown_minutes**2 / (2 * window_minutes)
-                if weekly_target * average_cooldown_window >= 7 * window_minutes:
-                    raise ValueError("wellness weekly target is infeasible with the configured cooldown")
             for name in nullable_ranges:
                 normalized_rule[name] = rule[name]
             required_common = (
@@ -543,7 +533,7 @@ def build_preview_plan(
                 or fact.get("bot_local_only") is not True
                 or fact.get("once_per_cycle") is not True
                 or fact.get("date_precision") != "date"
-                or fact.get("confirmation_source") != "target_private_plain_reply"
+                or fact.get("confirmation_source") not in {"target_private_plain_reply", "verified_calendar_boundary"}
                 or rule["timezone"] != "Asia/Shanghai"
                 or start_date is None or event_date is None or target_date is None
                 or confirmed_at is None
@@ -555,10 +545,12 @@ def build_preview_plan(
                 or event_date < start_date
                 or event_date > target_date
                 or target_date != confirmed_at.astimezone(local_zone).date()
+                or (fact.get("confirmation_source") == "verified_calendar_boundary"
+                    and target_date != event_date + timedelta(days=1))
                 or event_date > now.astimezone(local_zone).date()
                 or observed_at < confirmed_at
             ):
-                row.update(state="invalid_source", reason="经期后关怀需要本人确认及确认后的本地结束事实")
+                row.update(state="invalid_source", reason="经期后关怀需要有效的本地结束依据")
                 plans.append(row)
                 continue
             source_date = event_date
@@ -573,7 +565,8 @@ def build_preview_plan(
                 "sunlight_evening": "sunlight_opportunity",
                 "period_late_inquiry": "period_end_inquiry",
             }[rule_id]
-            if fact.get("kind") != expected_kind or source_date is None:
+            excellent = rule_id == "wellness_low_state" and fact.get("kind") == "sustained_excellent_state"
+            if (fact.get("kind") != expected_kind and not excellent) or source_date is None:
                 row.update(state="invalid_source", reason="来源记录格式无效")
                 plans.append(row)
                 continue
@@ -612,7 +605,7 @@ def build_preview_plan(
             expected_at = candidate_at
             end_at = candidate_end
             basis = {
-                "wellness_low_state": "连续低状态来源样本",
+                "wellness_low_state": "连续状态优秀来源样本" if excellent else "连续低状态来源样本",
                 "sunlight_evening": "当天明确日照记录",
                 "period_late_inquiry": "完整 Calendar 实际日期簇确认的经期第 6–8 天问询机会",
             }[rule_id]
@@ -702,7 +695,11 @@ def build_preview_plan(
                 row.update(state="invalid_source", reason="本人确认日期无效")
                 plans.append(row)
                 continue
-            basis = "本人确认后新鲜同步的经期后关怀（每个周期一次）"
+            basis = (
+                "日历确认经期结束后的关怀（每个周期一次）"
+                if fact.get("confirmation_source") == "verified_calendar_boundary"
+                else "本人确认后新鲜同步的经期后关怀（每个周期一次）"
+            )
             is_actual = True
         else:
             target_date = source_date

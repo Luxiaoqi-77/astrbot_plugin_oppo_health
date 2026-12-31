@@ -96,6 +96,8 @@ def dispatch_window_skip_reason(
         return "提醒时间尚未到"
     if now >= window_end:
         return "已错过本次发送时段，不补发"
+    if job.get("rule_id") == "wellness_low_state":
+        return None
     zone = ZoneInfo(rule["timezone"])
     local_now = now.astimezone(zone)
     local_minute = local_now.hour * 60 + local_now.minute
@@ -121,6 +123,46 @@ def dispatch_window_skip_reason(
     if in_quiet:
         return "处于免打扰时段，已跳过本次关怀"
     return None
+
+
+BLOCKED_PERIOD_REOPEN_RULE_IDS = ("confirmed_period_start", "period_late_inquiry")
+
+
+def _period_reopen_rule(rules, rule_id):
+    """Accept either the full rule mapping or one rule config (legacy callers)."""
+    if not isinstance(rules, dict):
+        return None
+    if isinstance(rules.get("enabled"), bool):
+        return rules
+    rule = rules.get(rule_id)
+    return rule if isinstance(rule, dict) else None
+
+
+def reopen_blocked_period_care(state, rules, event_ids, now, *, not_before=None):
+    """Release only never-sent period jobs that still have a same-day window."""
+    reopened = []
+    for event_id in event_ids:
+        job = state["jobs"].get(event_id)
+        rule_id = job.get("rule_id") if isinstance(job, dict) else None
+        rule = _period_reopen_rule(rules, rule_id)
+        if (
+            not job or rule_id not in BLOCKED_PERIOD_REOPEN_RULE_IDS
+            or rule is None
+            or job.get("state") != "handed_off"
+            or job.get("target_date") != now.date().isoformat()
+            or rule.get("enabled") is not True
+            or dispatch_window_skip_reason(rule, job, now, not_before) is not None
+        ):
+            continue
+        for attempt in reversed(state["attempts"]):
+            if attempt.get("job_id") == event_id and attempt.get("outcome") == "handed_off":
+                attempt.update(outcome="refresh_deferred", reason="consciousness_sync")
+                break
+        else:
+            continue
+        job.update(state="pending", reason="consciousness_sync", updated_at=now.isoformat())
+        reopened.append(event_id)
+    return reopened
 
 
 def eligible_inline_contexts(config, state, contexts, now, not_before=None):
@@ -201,19 +243,20 @@ def _pause_rule_jobs(state: dict[str, Any], rule_id: str, status: str, reason: s
 def cancel_predicted_period_jobs(
     state: dict[str, Any], now: datetime,
     reason: str = "本周期经期已实际开始，预测预告不再适用",
+    *,
+    latest_target_date: date | None = None,
+    keep_event_keys: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
-    """Cancel live forecast-lead jobs once this cycle has really started.
-
-    2026-10-28：主人比 OPPO 预测（10-31）提前 3 天实际来经期。按原设计
-    "来源快照里消失的事件不算取消"，10-29 / 10-30 09:00 仍会发出"预测还有
-    N 天"——语义已经错了。现在只要本机 Calendar 的实际日期簇确认本周期已
-    开始（D1–D3），就把所有还活着的 ``predicted_period_lead`` 任务标成 cancelled。
-    同一轮里 ``facts_from_capture()`` 也不再产本周期预测事实，所以不会被重建。
-    """
-    for job in state["jobs"].values():
-        if job.get("rule_id") != "predicted_period_lead":
+    """Cancel queued forecasts that can be attributed to the cycle already started."""
+    for job_id, job in state["jobs"].items():
+        if job_id in keep_event_keys or job.get("rule_id") != "predicted_period_lead":
             continue
         if job.get("state") not in _LIVE_JOB_STATES:
+            continue
+        target_date = job.get("target_date")
+        if latest_target_date is not None and (
+            not isinstance(target_date, str) or target_date > latest_target_date.isoformat()
+        ):
             continue
         job.update(state="cancelled", reason=reason, updated_at=now.isoformat())
     return state
@@ -265,6 +308,10 @@ def reconcile_jobs(
         source = _SOURCE_BY_RULE[rule_id]
         received = _fact_list(facts.get(source))
         if not received:
+            # Wellness facts announce new opportunities. An already pending
+            # opportunity is revalidated against a fresh sample at delivery.
+            if rule_id == "wellness_low_state":
+                continue
             _pause_rule_jobs(state, rule_id, "paused_source_missing", "来源记录暂不可用")
             continue
 
@@ -550,6 +597,8 @@ async def dispatch_due_async(
     persist: Callable[[dict[str, Any]], None] | None = None,
     not_before: datetime | None = None,
     defer_dispatch: bool = False,
+    retry_pending_wellness: bool = False,
+    defer_wellness: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
     """Async counterpart used by the plugin-owned safe care ingress.
 
@@ -561,7 +610,8 @@ async def dispatch_due_async(
     """
     validated = validate_config(config)
     state = recover_interrupted_attempts(current_state, now)
-    state = reconcile_jobs(validated, event_facts, state, now, not_before=not_before)
+    if not retry_pending_wellness:
+        state = reconcile_jobs(validated, event_facts, state, now, not_before=not_before)
     results: list[dict[str, str]] = []
     if persist is not None:
         persist(deepcopy(state))
@@ -572,6 +622,14 @@ async def dispatch_due_async(
         (
             (job_id, job) for job_id, job in state["jobs"].items()
             if job.get("state") == "pending"
+            and (not retry_pending_wellness or job.get("rule_id") == "wellness_low_state")
+            and (not defer_wellness or job.get("rule_id") != "wellness_low_state")
+            and validated["rules"][job["rule_id"]]["enabled"]
+            and (
+                job.get("rule_id") != "wellness_low_state"
+                or (_parse_aware(job.get("retry_at")) or now) <= now
+                or (_parse_aware(job.get("window_end")) or now) <= now
+            )
             and (_parse_aware(job.get("expected_at")) is not None)
             and _parse_aware(job.get("expected_at")) <= now
         ),
@@ -653,6 +711,10 @@ async def dispatch_due_async(
                     reason = "合并关怀已交给 AstrBot 私聊回复流程；平台送达状态未确认"
             for job_id, job, _rule in eligible:
                 job.update(state=outcome_name, reason=reason, updated_at=now.isoformat())
+                if outcome_name == "pending" and job["rule_id"] == "wellness_low_state":
+                    retry_at = _parse_aware(outcome.get("retry_at"))
+                    earliest = now + timedelta(seconds=20)
+                    job["retry_at"] = max(retry_at or earliest, earliest).isoformat()
                 attempts_by_job[job_id].update(
                     outcome="refresh_deferred" if outcome_name == "pending" else outcome_name,
                     reason=reason,

@@ -7,6 +7,10 @@ from copy import deepcopy
 from datetime import datetime, timedelta
 from typing import Any
 
+from .health_freshness import parse_aware
+
+OXYGEN_MAX_AGE = timedelta(hours=3)
+
 
 def current_random_activity_snapshot(
     value: Any,
@@ -29,7 +33,7 @@ def current_random_activity_snapshot(
         step_max_age: Maximum age of the same-day cumulative reference.
 
     Returns:
-        A defensive copy with stale steps removed, plus whether steps remain.
+        A defensive copy with stale steps and oxygen removed, plus whether steps remain.
     """
     if not isinstance(value, dict) or now.tzinfo is None or now.utcoffset() is None:
         return None, False
@@ -56,6 +60,16 @@ def current_random_activity_snapshot(
     if not isinstance(metrics, dict):
         current["metrics"] = {}
         return current, False
+    oxygen = metrics.get("blood_oxygen")
+    if isinstance(oxygen, dict):
+        measured_at = parse_aware(oxygen.get("measured_at"))
+        if (
+            measured_at is None
+            or measured_at > min(now, fetched_at)
+            or now - measured_at > OXYGEN_MAX_AGE
+        ):
+            metrics.pop("blood_oxygen")
+
     steps = metrics.get("steps")
     if (
         not isinstance(steps, dict)

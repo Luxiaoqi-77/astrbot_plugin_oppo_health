@@ -9,7 +9,7 @@ const ruleDefinitions = [
   { id: "post_period_care", name: "经期结束后关怀", description: "本人确认且确认后的只读同步可证明实际日期簇末日后，每个周期最多安排一次。" },
   { id: "period_late_inquiry", name: "经期结束确认询问", description: "实际经期第 6、7、8 天每天最多问一次；只接受目标私聊中的明确短肯定回复。" },
   { id: "weight_date_linked", name: "减肥模式下的体重观察", description: "只由本人私聊明确说“我想减肥/我要减肥”开启；“我不减肥”关闭。仅观察开启后实际测量的新记录，不读取体重数值。" },
-  { id: "wellness_low_state", name: "持续低状态关怀", description: "只在 OPPO 类别为“适当放松”（英文 Slow down）时判断持续低状态；“状态正常”不触发，也不读取状态分数或推断疾病。每条新的合格测量时间点独立抽样，以持续处于合格状态时平均每周约 5 次为目标；没有合格新样本时少于 5 次，冷却后同一天仍可再次抽样。本人主动查询不计入。" },
+  { id: "wellness_low_state", name: "身心状态关怀", description: "持续“适当放松”或“状态优秀”时可以关心。按连续独立样本判断，道晚安后暂停，醒来后恢复。" },
   { id: "sunlight_evening", name: "日照记录关怀", description: "每天 20:00–21:00 随机检查；当天真实记录为 0–5 分钟（含边界）才关怀一次，超过 5 跳过，缺失不按 0。" },
 ];
 
@@ -122,16 +122,15 @@ function renderRules() {
       : "";
     const wellnessControls = definition.id === "wellness_low_state" ? `
       ${field(`${definition.id}-mode`, "低状态判定方式", `<select id="${definition.id}-mode" data-rule="${definition.id}" data-path="mode"><option value="unconfirmed" ${rule.mode === "unconfirmed" ? "selected" : ""}>尚未确认</option><option value="numeric" ${rule.mode === "numeric" ? "selected" : ""}>按分数阈值</option><option value="slow_down_category" ${rule.mode === "slow_down_category" ? "selected" : ""}>只按“适当放松”类别</option></select>`, "类别方案只认 OPPO 显示的“适当放松”（英文 Slow down）；“状态正常”不触发。类别方案不读取或比较分数；离开“适当放松”并完成恢复去抖后视为恢复。")}
-      ${field(`${definition.id}-daily-cap`, "每日主动关怀上限", '<output class="read-only-value">不设每日硬上限</output>', "每周目标是平均频率，不是固定 5 个日期；同一持续状态须等冷却结束并出现新测量点后才可能再次关怀。")}
+      ${field(`${definition.id}-daily-cap`, "每日主动关怀上限", '<output class="read-only-value">不设每日硬上限</output>', "满足持续条件即可产生关怀机会；同一持续状态须等冷却结束并出现新测量点后才能再次关怀。")}
       ${field(`${definition.id}-tz-confirmed`, "设备时区已核实", `<input id="${definition.id}-tz-confirmed" type="checkbox" data-rule="${definition.id}" data-path="timezone_confirmed" ${rule.timezone_confirmed ? "checked" : ""} />`, "状态来源没有写明设备时区；未勾选时不会解释测量时间。")}
       ${field(`${definition.id}-low`, "低值阈值（仅数值方案）", `<input id="${definition.id}-low" type="number" min="0" max="999" step="1" data-nullable="true" data-rule="${definition.id}" data-path="low_score_threshold" value="${rule.low_score_threshold ?? ""}" />`, "类别方案不使用分数阈值；数值方案仅在确认官方分值范围后填写。")}
       ${field(`${definition.id}-recovery`, "恢复阈值（仅数值方案）", `<input id="${definition.id}-recovery" type="number" min="0" max="999" step="1" data-nullable="true" data-rule="${definition.id}" data-path="recovery_score_threshold" value="${rule.recovery_score_threshold ?? ""}" />`, "类别方案不使用分数阈值；数值方案的恢复阈值需高于低值阈值。")}
-      ${field(`${definition.id}-confirmation`, "持续低状态时长（分钟）", `<input id="${definition.id}-confirmation" type="number" min="1" max="1440" step="1" data-nullable="true" data-rule="${definition.id}" data-path="confirmation_minutes" value="${rule.confirmation_minutes ?? ""}" placeholder="30" />`, "产品去抖建议：30 分钟；不是医疗判断。")}
-      ${field(`${definition.id}-samples`, "最少独立测量时间点", `<input id="${definition.id}-samples" type="number" min="2" max="100" step="1" data-nullable="true" data-rule="${definition.id}" data-path="minimum_independent_samples" value="${rule.minimum_independent_samples ?? ""}" placeholder="3" />`, "建议至少 3 个不同测量时间；同一点重复轮询不会增加样本数。")}
+      ${field(`${definition.id}-confirmation`, "持续状态时长（分钟）", `<input id="${definition.id}-confirmation" type="number" min="1" max="1440" step="1" data-nullable="true" data-rule="${definition.id}" data-path="confirmation_minutes" value="${rule.confirmation_minutes ?? ""}" placeholder="30" />`, "产品去抖建议：30 分钟；不是医疗判断。")}
+      ${field(`${definition.id}-samples`, "最少独立测量时间点", `<input id="${definition.id}-samples" type="number" min="2" max="100" step="1" data-nullable="true" data-rule="${definition.id}" data-path="minimum_independent_samples" value="${rule.minimum_independent_samples ?? ""}" placeholder="2" />`, "至少 2 个不同测量时间；同一点重复轮询不会增加样本数。")}
       ${field(`${definition.id}-recovery-delay`, "恢复去抖（分钟）", `<input id="${definition.id}-recovery-delay" type="number" min="1" max="1440" step="1" data-nullable="true" data-rule="${definition.id}" data-path="recovery_debounce_minutes" value="${rule.recovery_debounce_minutes ?? ""}" placeholder="15" />`, "建议 15 分钟且需要两个不同恢复测量点。")}
       ${field(`${definition.id}-sample-age`, "最新样本最长年龄（分钟）", `<input id="${definition.id}-sample-age" type="number" min="1" max="1440" step="1" data-nullable="true" data-rule="${definition.id}" data-path="maximum_sample_age_minutes" value="${rule.maximum_sample_age_minutes ?? ""}" placeholder="30" />`, "建议 30 分钟；相同测量时间不会重复计数。")}
-      ${field(`${definition.id}-cooldown`, "同一持续低状态关怀冷却（分钟）", `<input id="${definition.id}-cooldown" type="number" min="1" max="10080" step="1" data-nullable="true" data-rule="${definition.id}" data-path="repeat_cooldown_minutes" value="${rule.repeat_cooldown_minutes ?? ""}" placeholder="240" />`, "建议 4 小时；再次关怀仍须有新的低状态测量点。")}
-      ${field(`${definition.id}-weekly`, "平均每周关怀目标", `<input id="${definition.id}-weekly" type="number" min="1" max="7" step="1" data-rule="${definition.id}" data-path="weekly_target" value="${rule.weekly_target}" />`, "按持续合格状态的活跃发送时段与冷却间隔校准概率；目标是长期平均值，不保证每周固定次数。只有新鲜、不同的测量时间点参加抽样。")}
+      ${field(`${definition.id}-cooldown`, "同类状态关怀冷却（分钟）", `<input id="${definition.id}-cooldown" type="number" min="1" max="10080" step="1" data-nullable="true" data-rule="${definition.id}" data-path="repeat_cooldown_minutes" value="${rule.repeat_cooldown_minutes ?? ""}" placeholder="240" />`, "建议 4 小时；再次关怀仍须有新的同类状态测量点。")}
     ` : "";
     const latePeriodControls = definition.id === "period_late_inquiry" ? `
       ${field(`${definition.id}-start-day`, "后段询问起始日", `<input id="${definition.id}-start-day" type="number" min="4" max="30" step="1" data-rule="${definition.id}" data-path="start_day" value="${rule.start_day}" />`, "默认 D4；与 D1–D3 每日关怀互斥。")}
@@ -158,16 +157,18 @@ function renderRules() {
           ${wellnessControls}
           ${latePeriodControls}
           ${field(`${definition.id}-timezone`, "时区", `<input id="${definition.id}-timezone" data-rule="${definition.id}" data-path="timezone" type="text" value="${esc(rule.timezone)}" autocomplete="off" />`, "使用 IANA 时区，例如 Asia/Shanghai。")}
-          ${definition.id === "sunlight_evening"
-            ? field(`${definition.id}-window`, "随机检查时段", '<output class="read-only-value">20:00–21:00</output>', "此规则时段固定为每天 20:00–21:00。")
+          ${definition.id === "wellness_low_state"
+            ? field(`${definition.id}-window`, "可发送时段", '<output class="read-only-value">醒着时</output>')
+            : definition.id === "sunlight_evening"
+              ? field(`${definition.id}-window`, "随机检查时段", '<output class="read-only-value">20:00–21:00</output>', "此规则时段固定为每天 20:00–21:00。")
             : field(`${definition.id}-window-start`, "可发送时段", `<div class="quiet-row"><input id="${definition.id}-window-start" aria-label="可发送时段开始" data-rule="${definition.id}" data-path="send_window.start" type="time" value="${esc(rule.send_window.start)}" /><input id="${definition.id}-window-end" aria-label="可发送时段结束" data-rule="${definition.id}" data-path="send_window.end" type="time" value="${esc(rule.send_window.end)}" /></div>`, "开始至结束；此处只是规则设置。")}
           ${definition.id === "wellness_low_state" ? "" : field(`${definition.id}-max`, "该类事件每日上限", `<output id="${definition.id}-max" class="read-only-value">1 次</output>`, "按用户设定每个固定类别每日最多一次。")}
           ${definition.id === "wellness_low_state" || definition.id === "period_late_inquiry" ? "" : field(`${definition.id}-duplicate`, "重复保护时长（分钟）", `<input id="${definition.id}-duplicate" data-rule="${definition.id}" data-path="duplicate_window_minutes" type="number" min="1" max="1440" step="1" value="${rule.duplicate_window_minutes}" />`, "避免同一来源事件短时间重复安排。")}
-          ${field(`${definition.id}-quiet-start`, "免打扰时段", `<div class="quiet-row"><input id="${definition.id}-quiet-start" aria-label="免打扰开始" data-rule="${definition.id}" data-path="quiet_hours.start" type="time" value="${esc(rule.quiet_hours.start)}" /><input id="${definition.id}-quiet-end" aria-label="免打扰结束" data-rule="${definition.id}" data-path="quiet_hours.end" type="time" value="${esc(rule.quiet_hours.end)}" /></div>`, "跨午夜时也可设置，例如 22:00 至 08:00。")}
+          ${definition.id === "wellness_low_state" ? "" : field(`${definition.id}-quiet-start`, "免打扰时段", `<div class="quiet-row"><input id="${definition.id}-quiet-start" aria-label="免打扰开始" data-rule="${definition.id}" data-path="quiet_hours.start" type="time" value="${esc(rule.quiet_hours.start)}" /><input id="${definition.id}-quiet-end" aria-label="免打扰结束" data-rule="${definition.id}" data-path="quiet_hours.end" type="time" value="${esc(rule.quiet_hours.end)}" /></div>`, "跨午夜时也可设置，例如 22:00 至 08:00。")}
           ${field(`${definition.id}-tone`, "语气", `<select id="${definition.id}-tone" data-rule="${definition.id}" data-path="tone"><option value="gentle" ${rule.tone === "gentle" ? "selected" : ""}>温和克制</option><option value="brief" ${rule.tone === "brief" ? "selected" : ""}>简短自然</option></select>`)}
           ${field(`${definition.id}-stale`, "数据过期阈值（小时）", `<input id="${definition.id}-stale" data-rule="${definition.id}" data-path="stale_after_hours" type="number" min="1" max="336" step="1" value="${rule.stale_after_hours}" />`, "超过后暂停使用来源记录。")}
           ${field(`${definition.id}-dedup`, "去重方式", `<select id="${definition.id}-dedup" data-rule="${definition.id}" data-path="deduplication"><option value="per_event" ${rule.deduplication === "per_event" ? "selected" : ""}>每条来源事件一次</option><option value="per_local_date" ${rule.deduplication === "per_local_date" ? "selected" : ""}>每个本地日期一次</option></select>`)}
-          ${field(`${definition.id}-reschedule`, "错过时段后", `<select id="${definition.id}-reschedule" data-rule="${definition.id}" data-path="reschedule"><option value="skip_if_late" selected>跳过，不补发</option></select>`, "错过本次窗口不会在之后的时段补发。")}
+          ${definition.id === "wellness_low_state" ? "" : field(`${definition.id}-reschedule`, "错过时段后", `<select id="${definition.id}-reschedule" data-rule="${definition.id}" data-path="reschedule"><option value="skip_if_late" selected>跳过，不补发</option></select>`, "错过本次窗口不会在之后的时段补发。")}
         </div>
       <div class="rule-footer"><span>来源明确且未过期时才可能进入计划</span><span>${pageState?.privacy_status?.health_context_to_model_enabled ? "当前安全预检通过" : "当前安全预检未通过，已暂停"}</span></div>
       </details>

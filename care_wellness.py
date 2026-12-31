@@ -79,7 +79,8 @@ def empty_runtime_state() -> dict[str, Any]:
 
 
 def validate_runtime_state(value: object) -> dict[str, Any]:
-    if not isinstance(value, dict) or set(value) != _STATE_KEYS or value.get("schema_version") != 1:
+    if (not isinstance(value, dict) or set(value) - {"excellent"} != _STATE_KEYS
+            or value.get("schema_version") != 1):
         raise ValueError("wellness runtime state has an unsupported shape")
     if type(value.get("armed")) is not bool:
         raise ValueError("wellness runtime armed marker is invalid")
@@ -107,7 +108,13 @@ def validate_runtime_state(value: object) -> dict[str, Any]:
     for raw in slots + used:
         if not isinstance(raw, str) or len(raw) > 64 or _aware(raw) is None:
             raise ValueError("wellness runtime slot is invalid")
-    return deepcopy(value)
+    result = deepcopy(value)
+    if "excellent" in value:
+        excellent = value["excellent"]
+        if not isinstance(excellent, dict) or set(excellent) != _STATE_KEYS:
+            raise ValueError("excellent wellness runtime state is invalid")
+        result["excellent"] = validate_runtime_state(excellent)
+    return result
 
 
 def _aware(value: object) -> datetime | None:
@@ -173,21 +180,6 @@ def _configured(rule: object) -> tuple[str, str]:
     }
     if any(not _int_or_none(rule.get(key), *bounds) for key, bounds in ranges.items()):
         return "invalid_settings", "持续低值参数超出支持范围"
-    if isinstance(rule.get("repeat_cooldown_minutes"), int):
-        window_start = time.fromisoformat(rule["send_window"]["start"])
-        window_end = time.fromisoformat(rule["send_window"]["end"])
-        window_minutes = int((
-            datetime.combine(date.min, window_end) - datetime.combine(date.min, window_start)
-        ).total_seconds() // 60)
-        if rule["repeat_cooldown_minutes"] >= window_minutes:
-            return "invalid_settings", "提醒冷却必须短于每日可发送时段"
-        average_cooldown_window = (
-            rule["repeat_cooldown_minutes"]
-            - rule["repeat_cooldown_minutes"] ** 2 / (2 * window_minutes)
-        )
-        weekly_window_minutes = 7 * window_minutes
-        if rule["weekly_target"] * average_cooldown_window >= weekly_window_minutes:
-            return "invalid_settings", "当前发送时段和冷却无法达到每周频率目标"
     try:
         ZoneInfo(rule.get("timezone"))
     except (TypeError, ValueError, ZoneInfoNotFoundError):
@@ -336,6 +328,8 @@ def evaluate_capture(
     rule: object,
     current_state: object,
     now: datetime,
+    *,
+    excellent: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], WellnessSample | None]:
     """Consume one new verified source point and return metadata-only status."""
     if now.tzinfo is None or now.utcoffset() is None:
@@ -375,9 +369,10 @@ def evaluate_capture(
         "completeness": sample.completeness,
         "sample_id": sample.sample_id,
     }
+    matches = sample.category == "Excellent" if excellent else _low(sample, rule)
     if sample.sample_id == state.get("last_sample_id"):
         state["last_reason_code"] = "duplicate_source_sample"
-        duplicate_low = (not state["armed"] and bool(state.get("current_episode_id")) and _low(sample, rule))
+        duplicate_low = (not state["armed"] and bool(state.get("current_episode_id")) and matches)
         low_started = _aware(state.get("low_started_at"))
         duplicate_elapsed = sample.measured_at - low_started if low_started else timedelta(0)
         duplicate_confirmed = bool(
@@ -405,14 +400,15 @@ def evaluate_capture(
         source_date=sample.data_date.isoformat(),
     )
 
-    low_now = _low(sample, rule)
+    low_now = matches
     low_start = _aware(state.get("low_started_at"))
     if not state["armed"] and state.get("current_episode_id"):
         previous_was_low = state.get("last_reason_code") in {
             "low_episode_confirmed", "episode_active", "reminder_reserved",
             "sampled_no_reminder", "reminder_cooldown", "outside_send_window",
         }
-        if _recovered(sample, rule):
+        recovered = not matches if excellent else _recovered(sample, rule)
+        if recovered:
             if state.get("recovery_started_at") is None:
                 state["recovery_started_at"] = sample.measured_at.isoformat()
                 state["recovery_sample_count"] = 1
@@ -467,10 +463,11 @@ def evaluate_capture(
         )
         if confirmed:
             event_seed = str(state["low_started_at"])
-            episode_id = hashlib.sha256(f"oppo-health-low-state\0{event_seed}".encode()).hexdigest()
+            episode_kind = "excellent" if excellent else "low"
+            episode_id = hashlib.sha256(f"oppo-health-{episode_kind}-state\0{event_seed}".encode()).hexdigest()
             state.update(armed=False, current_episode_id=episode_id, last_reason_code="low_episode_confirmed")
             return state, {**status, "status": "low_confirmed", "reason_code": "low_episode_confirmed",
-                           "reason": "持续低状态条件已满足，等待随机关怀时段",
+                           "reason": "持续低状态条件已满足，等待关怀发送检查",
                            "low_confirmed": True}, sample
         state["last_reason_code"] = "awaiting_duration_and_samples"
         return state, {**status, "status": "confirming_low_state", "reason_code": state["last_reason_code"],
@@ -545,8 +542,9 @@ def weekly_candidate(
     now: datetime,
     *,
     chooser: Any = random.SystemRandom(),
+    excellent: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, str]:
-    """Sample a new qualifying event at a probability calibrated to weekly mean.
+    """Create a care opportunity as soon as a fresh sample confirms sustained low state.
 
     Args:
         state: Metadata-only wellness runtime state.
@@ -554,21 +552,13 @@ def weekly_candidate(
         status: Evaluation result for this capture.
         rule: A validated wellness rule.
         now: Time at which the source point was checked.
-        chooser: Random source used once for this distinct source point.
+        chooser: Retained for caller compatibility; no random draw is made.
 
     Returns:
         Updated runtime metadata, an event fact when sampled, and a safe status.
     """
     if status.get("status") == "duplicate_sample":
         return state, None, "同一测量时间点已处理，不重复抽样"
-    zone = ZoneInfo(rule["timezone"])
-    local_now = now.astimezone(zone)
-    send_start = time.fromisoformat(rule["send_window"]["start"])
-    send_end = time.fromisoformat(rule["send_window"]["end"])
-    local_clock = local_now.timetz().replace(tzinfo=None)
-    if not send_start <= local_clock < send_end:
-        state["last_reason_code"] = "outside_send_window"
-        return state, None, "当前不在主动关怀时段，跳过本次来源样本"
     if status.get("low_confirmed") is not True or sample is None or not state.get("current_episode_id"):
         return state, None, "当前没有满足持续条件的新样本"
     if sample.sample_id == state.get("last_reminder_sample_id"):
@@ -579,25 +569,12 @@ def weekly_candidate(
     if last_reminder is not None and now - last_reminder < cooldown:
         state["last_reason_code"] = "reminder_cooldown"
         return state, None, "同一持续状态仍在提醒冷却期"
-    elapsed = status.get("eligible_interval_minutes", 0)
-    if type(elapsed) not in {int, float} or elapsed <= 0:
-        return state, None, "等待下一条连续、独立且新鲜的状态样本"
-    eligible_start = sample.measured_at - timedelta(minutes=elapsed)
-    if last_reminder is not None:
-        eligible_start = max(eligible_start, last_reminder + cooldown)
-    eligible_minutes = _send_window_overlap_minutes(eligible_start, sample.measured_at, rule)
-    probability = weekly_event_sample_probability(eligible_minutes, rule)
-    if chooser.random() >= probability:
-        state["last_reason_code"] = "sampled_no_reminder"
-        return state, None, "本条合格样本未抽中；后续独立样本仍可参加抽样"
-
     event_id = hashlib.sha256(
         f"{state['current_episode_id']}\0{sample.sample_id}".encode()
     ).hexdigest()
-    window_end = min(
-        now + timedelta(minutes=15),
-        datetime.combine(local_now.date(), send_end, tzinfo=zone),
-    )
+    window_end = sample.measured_at + timedelta(minutes=rule["maximum_sample_age_minutes"])
+    if window_end <= now:
+        return state, None, "本次样本已到有效期上限"
     state.update(
         last_reminder_at=now.isoformat(),
         last_reminder_sample_id=sample.sample_id,
@@ -606,13 +583,14 @@ def weekly_candidate(
     )
     fact = {
         "event_id": event_id,
-        "kind": "sustained_low_state",
+        "kind": "sustained_excellent_state" if excellent else "sustained_low_state",
         "data_date": sample.data_date.isoformat(),
         "observed_at": sample.updated_at.isoformat(),
         "candidate_at": now.isoformat(),
         "candidate_window_end": window_end.isoformat(),
     }
-    return state, fact, "符合持续条件的新样本抽中关怀机会"
+    decision = "连续状态优秀，产生关怀机会" if excellent else "持续条件已满足，产生关怀机会"
+    return state, fact, decision
 
 def sunlight_candidate(
     capture: object,

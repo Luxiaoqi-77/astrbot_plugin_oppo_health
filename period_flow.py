@@ -349,6 +349,33 @@ def confirmed_end_record(
     return None
 
 
+def calendar_end_record(calendar_months, today, observed_at):
+    """Recognize a verified transition out of the latest actual period."""
+    current = current_period_cluster(calendar_months, today)
+    if current is None:
+        return None
+    cluster, _ = current
+    end = _as_date(cluster["end_date"])
+    start = cluster["start_date"]
+    if end is None or end >= today or cluster.get("end_boundary_classified") is not True:
+        return None
+    return {
+        "event_id": _period_event_id("period-end", start, end.isoformat()),
+        "cycle_id": period_cycle_id(start),
+        "confirmed": True,
+        "period_start_date": start,
+        "event_date": end.isoformat(),
+        "date_precision": "date",
+        "timezone": "Asia/Shanghai",
+        "confirmation_source": "verified_calendar_boundary",
+        "confirmed_at": observed_at,
+        "observed_at": observed_at,
+        "target_date": (end + timedelta(days=1)).isoformat(),
+        "end_boundary_classified": True,
+        "bot_local_only": True,
+    }
+
+
 def post_period_care_fact(end_record: object) -> dict[str, Any] | None:
     """Return one idempotent post-period fact from a verified local end record."""
     if (
@@ -372,7 +399,7 @@ def post_period_care_fact(end_record: object) -> dict[str, Any] | None:
         "observed_at": end_record.get("observed_at"),
         "confirmed_at": end_record.get("confirmed_at"),
         "confirmed": True,
-        "confirmation_source": "target_private_plain_reply",
+        "confirmation_source": end_record.get("confirmation_source"),
         "bot_local_only": True,
         "date_precision": "date",
         "once_per_cycle": True,

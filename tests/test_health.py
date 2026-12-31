@@ -7,6 +7,7 @@ from snapshot import summarize, collect
 from cloud_client import day_range, fetch
 from care_logic import (
     choose_sleep_care,
+    device_wake_clears_goodnight,
     due_kind,
     explicit_goodnight_message,
     legacy_dispatch_skip_reason,
@@ -51,6 +52,14 @@ class HealthTests(unittest.TestCase):
   next_time=dt.datetime.combine(tomorrow,dt.time(15),tzinfo=TZ)
   next_state=dict(date=tomorrow.isoformat(),activity_due=next_time.isoformat())
   self.assertEqual(due_kind(next_state,None,next_time,next_time-dt.timedelta(hours=8)),'activity')
+
+ def test_device_wake_after_midnight_goodnight_clears_quiet(self):
+  bedtime=dict(wellness_bedtime_at=at(1,51).isoformat(),goodnight_date=DAY.isoformat())
+  self.assertTrue(device_wake_clears_goodnight(bedtime,sleep_snapshot(at(9,10)),at(9,10)))
+  self.assertFalse(device_wake_clears_goodnight(bedtime,sleep_snapshot(at(2,10)),at(2,10)))
+  nap=dict(wellness_bedtime_at=at(10,0).isoformat(),goodnight_date=DAY.isoformat())
+  self.assertFalse(device_wake_clears_goodnight(nap,sleep_snapshot(at(10,10)),at(10,10)))
+  self.assertFalse(device_wake_clears_goodnight({},sleep_snapshot(at(9,10)),at(9,10)))
 
  def test_steps_deduplicate_and_hide(self):
   a=dict(clientDataId='a',deviceUniqueId='watch',display=1,startTimestamp=ms(8),endTimestamp=ms(9),steps=100,modifiedTime=1)

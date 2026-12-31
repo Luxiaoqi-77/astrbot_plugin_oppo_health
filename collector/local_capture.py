@@ -1032,15 +1032,38 @@ def _emulator_date() -> str:
 
 
 UI_REFRESH_INTERVAL = 900
+UI_RETRY_MIN_GAP = 60
 UI_REFRESH_STATE = Path.home() / ".local/share/astrbot-oppo-health/ui-refresh-state.json"
+UI_FAILURE_WORDS = (
+    "update failed", "sync failed", "network error", "no network",
+    "更新失败", "同步失败", "网络异常", "网络不可用",
+)
+UI_UPDATING_WORDS = (
+    "updating data", "syncing", "正在更新", "正在同步", "更新中", "同步中",
+)
+
+
+def _summary_signature(screen: dict[str, Any]) -> frozenset[str]:
+    """Return the home summary texts, for detecting a visible value change."""
+    return frozenset(text.strip() for text in _texts(screen) if text.strip())
 
 
 def _refresh_home_if_due(screen: dict[str, Any], vision: Path) -> dict[str, Any]:
     """Pull cloud data at most once per interval before reading local pages.
 
-    A visible updating indicator followed by its disappearance is required.
-    This confirms completion of the UI operation, not cloud data freshness.
-    Only timestamps and the operation outcome are persisted.
+    2026-11-19：原来的实现必须亲眼看到「正在更新」出现再消失，45 秒内凑不齐
+    就整轮判失败；失败还会把 900 秒冷却锁死，而重试间隔只有 5/15/30 秒，
+    所以每轮最多只有一次真实刷新机会，看漏一眼整轮采集就报废（当天 14:33、
+    14:50、15:06 三轮回采不到任何页面，状态与经期一并停摆）。现在：
+
+    - 看到指示器出现后消失：照旧算成功；
+    - 刷新后首页数值确实变了：也算成功；
+    - 两种证据都没看到、但也没有任何失败提示、页面仍在首页：记为 noop 并
+      继续读页面。数据新鲜度由页面自身的时间戳字段校验，不再靠猜动画；
+    - 只有「看到网络/同步失败」和「指示器出现后一直不消失」才判失败。
+
+    失败也不再锁满 900 秒：距上次失败满 UI_RETRY_MIN_GAP 秒就允许真正重试。
+    只持久化时间戳与结果，不含任何健康内容；结果里带 evidence 便于追查。
     """
     import fcntl
 
@@ -1061,9 +1084,13 @@ def _refresh_home_if_due(screen: dict[str, Any], vision: Path) -> dict[str, Any]
         if 0 <= elapsed < UI_REFRESH_INTERVAL:
             if prior.get("status") == "complete":
                 return screen
-            raise CaptureError("cloud_refresh_previous_incomplete")
+            retryable = prior.get("status") == "failed" and elapsed >= UI_RETRY_MIN_GAP
+            if not retryable:
+                raise CaptureError("cloud_refresh_previous_incomplete")
 
-        receipt = {"attempted_at": now, "status": "running"}
+        prior_noop = prior.get("noop_streak")
+        noop_streak = prior_noop if type(prior_noop) is int and prior_noop >= 0 else 0
+        receipt = {"attempted_at": now, "status": "running", "noop_streak": noop_streak}
 
         def save_receipt():
             temporary = path.with_suffix(".tmp")
@@ -1097,28 +1124,45 @@ def _refresh_home_if_due(screen: dict[str, Any], vision: Path) -> dict[str, Any]
             _assert_foreground(force=True)
             _adb("shell", "input", "swipe", str(width // 2), str(int(height * .28)),
                  str(width // 2), str(int(height * .78)), "650")
+            baseline = _summary_signature(current)
+            moved = False
             deadline = time.monotonic() + 45
             updating_seen = False
+
+            def mark_complete(value: dict[str, Any], evidence: str) -> dict[str, Any]:
+                receipt.update(
+                    status="complete", completed_at=time.time(),
+                    evidence=evidence, noop_streak=0 if evidence != "noop" else noop_streak + 1,
+                )
+                save_receipt()
+                value["_ui_refresh"] = {
+                    "evidence": evidence, "noop_streak": receipt["noop_streak"],
+                }
+                return value
+
             while time.monotonic() < deadline:
                 current = _capture(vision)
                 labels = " ".join(_texts(current)).casefold()
-                if any(word in labels for word in (
-                    "update failed", "sync failed", "network error", "no network",
-                    "更新失败", "同步失败", "网络异常", "网络不可用",
-                )):
+                if any(word in labels for word in UI_FAILURE_WORDS):
                     raise CaptureError("cloud_refresh_failed")
-                updating = any(word in labels for word in (
-                    "updating data", "syncing", "正在更新", "正在同步", "更新中", "同步中",
-                ))
+                updating = any(word in labels for word in UI_UPDATING_WORDS)
                 updating_seen = updating_seen or updating
-                if updating_seen and not updating and _is_home(current):
-                    receipt.update(status="complete", completed_at=time.time())
-                    save_receipt()
-                    return current
+                if not updating and _is_home(current):
+                    if updating_seen:
+                        return mark_complete(current, "indicator")
+                    if moved and _summary_signature(current) != baseline:
+                        return mark_complete(current, "value_changed")
+                moved = True
                 time.sleep(1)
-            raise CaptureError("cloud_refresh_timeout" if updating_seen else "cloud_refresh_unverified")
+            if updating_seen:
+                raise CaptureError("cloud_refresh_timeout")
+            # 2026-11-19：没看到指示器、也没看到失败提示。宁可记 noop 继续读页面，
+            # 也不要把整轮采集判死——页面自身的时间戳仍会被下游逐项校验。
+            home = current if _is_home(current) else screen
+            return mark_complete(home, "noop")
         except Exception:
             receipt["status"] = "failed"
+            receipt.pop("evidence", None)
             save_receipt()
             raise
 
@@ -1544,6 +1588,7 @@ def collect(fields: list[str], *, labels_only: bool = False) -> dict[str, Any]:
 
             started_on_cycle_page = _is_cycle_calendar(screen)
             screen = _refresh_home_if_due(screen, vision)
+            refresh_note = screen.get("_ui_refresh") if isinstance(screen, dict) else None
             if not _is_home(screen) and started_on_cycle_page and "cycle_calendar" in fields:
                 if _page(screen, "Calendar") and _page(screen, "Cycle"):
                     stamp = dt.datetime.now().astimezone().isoformat()
@@ -1663,6 +1708,10 @@ def collect(fields: list[str], *, labels_only: bool = False) -> dict[str, Any]:
                         _capture(vision)
             status = "ok" if any(value.get("data") for value in pages.values()) else "unavailable"
             result = {"status": status, "reason": None if status == "ok" else "no_page_verified", "pages": pages}
+            if isinstance(refresh_note, dict):
+                # 2026-11-19：把本轮刷新是靠什么证据通过的带到上层日志，
+                # 连续 noop 时能一眼看出下拉刷新其实没起作用。
+                result["ui_refresh"] = refresh_note
             # 2026-10-28 临时诊断：把每轮结果留一份到本机临时文件，用于定位
             # 「插件跑了采集但没排出关怀」的原因。定位完删除。
             try:

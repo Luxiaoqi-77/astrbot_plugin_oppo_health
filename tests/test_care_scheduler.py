@@ -438,6 +438,84 @@ class CareSchedulerTests(unittest.TestCase):
         self.assertEqual(sender.plans[0]["rule_id"], "wellness_low_state")
         self.assertNotIn("score", repr(sender.plans[0]))
 
+    def test_excellent_wellness_can_dispatch_at_night_after_sleep_deferral(self):
+        config = _enabled_config("wellness_low_state")
+        _configure_wellness(config["rules"]["wellness_low_state"])
+        now = _at("2026-10-09T23:10:00")
+        facts = {"wellness_low_state": [{
+            "event_id": "excellent-test",
+            "kind": "sustained_excellent_state",
+            "data_date": now.date().isoformat(),
+            "observed_at": now.isoformat(),
+            "candidate_at": now.isoformat(),
+            "candidate_window_end": (now + timedelta(minutes=30)).isoformat(),
+        }]}
+        sender = SyntheticSender()
+        state, results = asyncio.run(care_scheduler.dispatch_due_async(
+            config, facts, {}, now, sender, defer_wellness=True,
+        ))
+        self.assertFalse(results)
+        self.assertFalse(sender.plans)
+        _, results = asyncio.run(care_scheduler.dispatch_due_async(
+            config, {}, state, now + timedelta(minutes=1), sender, retry_pending_wellness=True,
+        ))
+        self.assertEqual(results[0]["outcome"], "handed_off")
+        self.assertIn("状态优秀", sender.plans[0]["basis"])
+
+    def test_wellness_retry_survives_chat_and_coordination_without_new_candidate(self):
+        config = _enabled_config("wellness_low_state")
+        _configure_wellness(config["rules"]["wellness_low_state"])
+        start = _at("2026-10-09T15:23:00")
+        ready = start + timedelta(minutes=16)
+        expires = start + timedelta(minutes=28)
+        facts = {"wellness_low_state": [{
+            "event_id": "b" * 64,
+            "kind": "sustained_low_state",
+            "data_date": "2026-10-09",
+            "observed_at": start.isoformat(),
+            "candidate_at": start.isoformat(),
+            "candidate_window_end": expires.isoformat(),
+        }]}
+
+        class Sender:
+            def __init__(self):
+                self.calls = []
+
+            async def dispatch_batch(self, plans):
+                self.calls.extend(plans)
+                if len(self.calls) == 1:
+                    return {"outcome": "deferred", "retry_at": ready.isoformat()}
+                return {"outcome": "handed_off"}
+
+        sender = Sender()
+
+        def dispatch(state, when, new_facts=None, **options):
+            return asyncio.run(care_scheduler.dispatch_due_async(
+                config, new_facts or {}, state, when, sender, **options
+            ))
+
+        state, results = dispatch({}, start, facts, defer_dispatch=True)
+        self.assertFalse(results)
+        self.assertFalse(sender.calls)
+
+        state, results = dispatch(state, start + timedelta(minutes=4), retry_pending_wellness=True)
+        self.assertEqual(results[0]["outcome"], "pending")
+        state, results = dispatch(state, ready - timedelta(seconds=1))
+        self.assertFalse(results)
+        self.assertEqual(len(sender.calls), 1)
+
+        expired_state, results = dispatch(state, expires, retry_pending_wellness=True)
+        self.assertEqual(results[0]["outcome"], "skipped")
+        self.assertEqual(len(sender.calls), 1)
+        self.assertEqual(next(iter(expired_state["jobs"].values()))["state"], "skipped")
+
+        state, results = dispatch(state, ready, retry_pending_wellness=True)
+        self.assertEqual(results[0]["outcome"], "handed_off")
+        state, results = dispatch(state, ready + timedelta(seconds=20), retry_pending_wellness=True)
+        self.assertFalse(results)
+        self.assertEqual(len(sender.calls), 2)
+        self.assertEqual(sender.calls[0]["event_id"], sender.calls[1]["event_id"])
+
     def test_coincident_health_reasons_are_handed_off_as_one_batch(self):
         config = care_rules.default_config()
         config["rules"]["confirmed_period_start"]["enabled"] = True
@@ -582,6 +660,20 @@ class CancelPredictedPeriodJobsTests(unittest.TestCase):
         self.assertIn("本周期经期已实际开始", state["jobs"]["a"]["reason"])
         self.assertEqual(state["jobs"]["c"]["state"], "pending")
 
+    def test_scoped_cancellation_preserves_later_forecast(self):
+        now = _at("2026-10-28T15:00:00")
+        state = self._state(now)
+        state["jobs"]["a"]["target_date"] = "2026-10-29"
+        state["jobs"]["b"]["target_date"] = "2026-11-25"
+        state["jobs"]["d"] = dict(state["jobs"]["a"])
+        state = care_scheduler.cancel_predicted_period_jobs(
+            state, now, latest_target_date=now.date().replace(day=31),
+            keep_event_keys=frozenset({"d"}),
+        )
+        self.assertEqual(state["jobs"]["a"]["state"], "cancelled")
+        self.assertEqual(state["jobs"]["b"]["state"], "pending")
+        self.assertEqual(state["jobs"]["d"]["state"], "pending")
+
     def test_terminal_jobs_keep_their_original_outcome(self):
         now = _at("2026-10-28T15:00:00")
         state = self._state(now)
@@ -686,3 +778,42 @@ class InlineCareDeduplicationTests(unittest.TestCase):
         ))
         api.stage_local_health_context.assert_not_called()
         repo.save_scheduler_state.assert_not_called()
+
+
+def test_consciousness_sync_reopens_only_current_unsent_period_job():
+    now = _at("2026-10-09T12:00")
+    rule = _enabled_config("confirmed_period_start")["rules"]["confirmed_period_start"]
+    job = {
+        "rule_id": "confirmed_period_start", "state": "handed_off",
+        "target_date": "2026-10-09",
+        "expected_at": _at("2026-10-09T09:00").isoformat(),
+        "window_end": _at("2026-10-09T21:00").isoformat(),
+    }
+    state = {
+        "jobs": {"today": job, "older": dict(job, target_date="2026-10-08")},
+        "attempts": [{"job_id": name, "outcome": "handed_off"} for name in ("today", "older")],
+    }
+    assert care_scheduler.reopen_blocked_period_care(state, rule, ["today", "older"], now) == ["today"]
+    assert job["state"] == "pending"
+    assert state["jobs"]["older"]["state"] == "handed_off"
+    assert state["attempts"][0]["outcome"] == "refresh_deferred"
+    assert care_scheduler.reopen_blocked_period_care(state, rule, ["today"], now) == []
+
+
+def test_consciousness_sync_reopens_unsent_end_inquiry():
+    now = _at("2026-10-09T12:00")
+    rules = _enabled_config("period_late_inquiry")["rules"]
+    job = {
+        "rule_id": "period_late_inquiry", "state": "handed_off",
+        "target_date": "2026-10-09",
+        "expected_at": _at("2026-10-09T09:00").isoformat(),
+        "window_end": _at("2026-10-09T21:00").isoformat(),
+    }
+    state = {
+        "jobs": {"today": job},
+        "attempts": [{"job_id": "today", "outcome": "handed_off"}],
+    }
+    assert care_scheduler.reopen_blocked_period_care(state, rules, ["today"], now) == ["today"]
+    assert job["state"] == "pending"
+    assert job["reason"] == "consciousness_sync"
+    assert state["attempts"][0]["outcome"] == "refresh_deferred"

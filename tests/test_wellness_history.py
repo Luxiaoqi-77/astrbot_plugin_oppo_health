@@ -29,7 +29,7 @@ def rule():
         mode="slow_down_category",
         timezone_confirmed=True,
         confirmation_minutes=30,
-        minimum_independent_samples=3,
+        minimum_independent_samples=2,
         recovery_debounce_minutes=15,
         maximum_sample_age_minutes=30,
         repeat_cooldown_minutes=240,
@@ -98,9 +98,9 @@ def test_replay_distinguishes_confirmation_duplicate_sampling_and_candidate(tmp_
     assert records[2]["evaluation_state"] == "duplicate_sample"
     assert records[2]["low_sample_count"] == 2
     assert records[3]["low_confirmed"] is True
-    assert records[3]["candidate_created"] is False
-    assert "未抽中" in records[4]["decision"]
-    assert records[5]["candidate_created"] is True
+    assert records[3]["candidate_created"] is True
+    assert "冷却" in records[4]["decision"]
+    assert records[5]["candidate_created"] is False
     assert records[5]["low_started_at"] == NOW.isoformat()
     assert stat.S_IMODE(repo.wellness_history_path.stat().st_mode) == 0o600
     assert "score" not in json.dumps(records)
@@ -193,3 +193,44 @@ def test_history_write_failure_does_not_interrupt_care():
     )
     namespace["_record_wellness_history"](fake, NOW, {}, {}, {}, "等待样本", False)
     logger.warning.assert_called_once()
+
+
+def test_two_points_thirty_minutes_trigger_without_random_draw_and_keep_cooldown():
+    settings = rule()
+    state = empty_runtime_state()
+    chooser = Mock()
+
+    def tick(minute, category="Slow down"):
+        nonlocal state
+        now = NOW + timedelta(minutes=minute)
+        page = capture(now)
+        page["pages"]["wellness_home"]["data"]["metrics"]["category"] = category
+        state, evaluation, sample = evaluate_capture(page, settings, state, now)
+        state, fact, decision = weekly_candidate(
+            state, sample, evaluation, settings, now, chooser=chooser
+        )
+        return evaluation, fact, decision
+
+    assert tick(0)[1] is None
+    evaluation, fact, _ = tick(30)
+    assert state["low_sample_count"] == 2
+    assert evaluation["low_confirmed"] is True
+    assert fact is not None
+    assert "同一测量时间点" in tick(30)[2]
+    for minute in range(45, 270, 15):
+        assert tick(minute)[1] is None
+    assert tick(270)[1] is not None
+    chooser.random.assert_not_called()
+
+
+def test_normal_point_breaks_streak_and_less_than_thirty_minutes_waits():
+    settings = rule()
+    state = empty_runtime_state()
+    for minute, category in [(0, "Slow down"), (15, "Good"), (30, "Slow down"), (45, "Slow down")]:
+        now = NOW + timedelta(minutes=minute)
+        page = capture(now)
+        page["pages"]["wellness_home"]["data"]["metrics"]["category"] = category
+        state, evaluation, sample = evaluate_capture(page, settings, state, now)
+        state, fact, _ = weekly_candidate(state, sample, evaluation, settings, now)
+        assert fact is None
+    assert state["low_started_at"] == (NOW + timedelta(minutes=30)).isoformat()

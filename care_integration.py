@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 try:
     from .period_flow import (
+        calendar_end_record,
         calendar_months_from_capture,
         confirmed_end_record,
         current_period_cluster,
@@ -26,6 +27,7 @@ try:
     )
 except ImportError:  # Support focused tests importing the plugin directory directly.
     from period_flow import (
+        calendar_end_record,
         calendar_months_from_capture,
         confirmed_end_record,
         current_period_cluster,
@@ -102,7 +104,12 @@ def _period_day_guidance(day_number: object) -> str:
         number = int(day_number)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         number = 3
-    return _PERIOD_DAY_GUIDANCE.get(number, _PERIOD_DAY_GUIDANCE[3])
+    number = number if number in _PERIOD_DAY_GUIDANCE else 3
+    day_label = ("第一天", "第二天", "第三天")[number - 1]
+    return (
+        _PERIOD_DAY_GUIDANCE[number]
+        + f"发给她的话里要自然说清今天是月经{day_label}，再接当天的关心。"
+    )
 
 
 _PREDICTED_LEAD_GUIDANCE = {
@@ -150,6 +157,28 @@ def _prediction_starts(values: list[str]) -> list[str]:
             starts.append(current.isoformat())
         previous = current
     return starts
+
+
+def _prediction_event_id(
+    start_date: date, lead_days: int, visible_period: str, jobs: dict[str, Any],
+) -> str:
+    # A forecast moving by up to a week remains the same reminder. Older jobs
+    # used the visible month alone, so also check their inferred forecast date.
+    rule_id = "predicted_period_lead"
+    nearby_dates = [start_date + timedelta(days=offset)
+                    for offset in (0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7)]
+    for anchor in nearby_dates:
+        stable_id = f"cycle-forecast:{anchor}:predicted:D-{lead_days}"
+        if event_key(rule_id, stable_id) in jobs:
+            return stable_id
+    months = dict.fromkeys([visible_period, *(anchor.isoformat()[:7] for anchor in nearby_dates)])
+    for month in months:
+        stable_id = f"cycle-month:{month}:predicted:D-{lead_days}"
+        job = jobs.get(event_key(rule_id, stable_id), {})
+        old_target = _valid_date(job.get("target_date"))
+        if old_target and date.fromisoformat(old_target) + timedelta(days=lead_days) in nearby_dates:
+            return stable_id
+    return f"cycle-forecast:{start_date}:predicted:D-{lead_days}"
 
 
 def _valid_timestamp(value: object) -> str | None:
@@ -231,6 +260,14 @@ def _is_stale(
     return now.astimezone(rule_zone) - freshness > timedelta(hours=min(thresholds))
 
 
+def started_cycle_forecast_cutoff(calendar_months: list[object], today: date) -> date | None:
+    current = current_period_cluster(calendar_months, today)
+    if current is None:
+        return None
+    cutoff = date.fromisoformat(current[0]["start_date"]) + timedelta(days=14)
+    return cutoff if today <= cutoff else None
+
+
 def facts_from_capture(
     capture: object,
     config: object,
@@ -243,6 +280,7 @@ def facts_from_capture(
     period_inquiry_sent_dates: set[str] | None = None,
     period_confirmed_cycle_ids: set[str] | None = None,
     period_postcare_cycle_ids: set[str] | None = None,
+    prediction_jobs: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, str], list[dict[str, Any]]]:
     """Return minimal rule facts, private prompt contexts, and safe status rows.
 
@@ -284,8 +322,6 @@ def facts_from_capture(
             if (parsed := _valid_date(value)) is not None
         }) if isinstance(metrics.get("period_dates", []), list) else []
 
-        # The collector exposes a single visible calendar month. A month-scoped
-        # opaque ID stays stable when the predicted day moves inside that view.
         predicted_rule = rules.get("predicted_period_lead")
         if (
             isinstance(predicted_rule, dict)
@@ -301,16 +337,10 @@ def facts_from_capture(
                 item for item in _prediction_starts(predicted)
                 if date.fromisoformat(item) >= local_today
             ]
-            # 2026-10-28：本机 Calendar 的实际日期簇已确认本周期开始（D1–D3）时，
-            # 属于这一周期的预测就算还没被 OPPO 重算，也不能再当"未来经期预告"
-            # 发出去（主人 10-28 实际开始，预测还写着 10-31）。这里把开始日
-            # +14 天以内的预测全部过滤掉，等下一个周期自然恢复。
-            active_start_fact = start_care_fact(calendar_months, local_today)
-            if active_start_fact is not None:
-                active_start = date.fromisoformat(active_start_fact["event_date"])
+            cutoff = started_cycle_forecast_cutoff(calendar_months, local_today)
+            if cutoff is not None:
                 future_starts = [
-                    item for item in future_starts
-                    if date.fromisoformat(item) > active_start + timedelta(days=14)
+                    item for item in future_starts if date.fromisoformat(item) > cutoff
                 ]
             if future_starts:
                 start_date = date.fromisoformat(future_starts[0])
@@ -320,7 +350,7 @@ def facts_from_capture(
                     target_date = start_date - timedelta(days=lead_days)
                     if target_date < local_today:
                         continue
-                    event_id = f"cycle-month:{period}:predicted:D-{lead_days}"
+                    event_id = _prediction_event_id(start_date, lead_days, period, prediction_jobs or {})
                     fact = {
                         "event_id": event_id,
                         "kind": "prediction",
@@ -330,7 +360,8 @@ def facts_from_capture(
                     }
                     stage_facts.append(fact)
                     contexts[event_key("predicted_period_lead", event_id)] = (
-                        "（背景，不要复述）" + _predicted_lead_guidance(lead_days) + _VARY_HINT
+                        "开头直接说预计什么时候来月经，发给她的话里要说出‘月经’。"
+                        + _predicted_lead_guidance(lead_days)
                     )
                 if stage_facts:
                     facts["predicted_period"] = stage_facts
@@ -462,26 +493,30 @@ def facts_from_capture(
             if collected:
                 facts[source] = collected
 
-        if cycle is not None and period_end_confirmation is not None:
+        calendar_today = now.astimezone(ZoneInfo("Asia/Shanghai")).date()
+        calendar_end = calendar_end_record(calendar_months, calendar_today, cycle["observed_at"])
+        end_record = None
+        if period_end_confirmation is not None:
             end_record = confirmed_end_record(
-                calendar_months,
-                period_end_confirmation,
-                sync_observed_at=cycle["observed_at"],
+                calendar_months, period_end_confirmation, sync_observed_at=cycle["observed_at"],
             )
             if end_record is not None:
                 facts["confirmed_period_end"] = [end_record]
-                post_fact = post_period_care_fact(end_record)
-                if (post_fact is not None
-                        and post_fact.get("cycle_id") not in postcare_cycles):
-                    facts["post_period_care"] = [post_fact]
-                    contexts[event_key("post_period_care", post_fact["event_id"])] = (
-                        "（背景，不要复述）她这次经期刚结束，身体还在恢复。"
-                        "先跟她说句辛苦了；提醒她这几天多吃点有营养的补一补能量、"
-                        "多歇一会儿别硬撑。也可以顺手分享一点有意思的女性生理小知识"
-                        "（比如经期结束后身体怎么恢复、为什么会掉铁），"
-                        "说得像聊天、不要科普腔，也不要说「看到记录」「检测到」或给医嘱。"
-                        + _VARY_HINT
-                    )
+        if end_record is None and calendar_end and calendar_end["target_date"] == calendar_today.isoformat():
+            end_record = calendar_end
+        if end_record is not None:
+            post_fact = post_period_care_fact(end_record)
+            if (post_fact is not None
+                    and post_fact.get("cycle_id") not in postcare_cycles):
+                facts["post_period_care"] = [post_fact]
+                contexts[event_key("post_period_care", post_fact["event_id"])] = (
+                    "（背景，不要复述）她这次经期刚结束，身体还在恢复。"
+                    "先跟她说句辛苦了；提醒她这几天多吃点有营养的补一补能量、"
+                    "多歇一会儿别硬撑。也可以顺手分享一点有意思的女性生理小知识"
+                    "（比如经期结束后身体怎么恢复、为什么会掉铁），"
+                    "说得像聊天、不要科普腔，也不要说「看到记录」「检测到」或给医嘱。"
+                    + _VARY_HINT
+                )
 
         cycle_date = period or (max(predicted + actual) if predicted or actual else None)
         predicted_rule_rows = [
@@ -613,6 +648,11 @@ def facts_from_capture(
                             evaluation_state="confirmation_sync_pending",
                             reason="已收到明确确认；等待确认后的完整本地 Calendar 同步",
                         )
+                elif cluster.get("end_boundary_classified") is True and start_text <= cluster["end_date"] < today.isoformat():
+                    late_status.update(
+                        evaluation_state="ended",
+                        reason="日历已确认本次经期的结束边界",
+                    )
                 elif period_day < 6:
                     late_status.update(
                         evaluation_state="waiting_for_late_phase",

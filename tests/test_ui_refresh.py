@@ -54,17 +54,69 @@ def test_exact_interval_permits_next_refresh(ui, monkeypatch):
     assert adb.call_count == 1
 
 
-@pytest.mark.parametrize("indicator,reason", [(False, "cloud_refresh_unverified"), (True, "cloud_refresh_timeout")])
-def test_incomplete_refresh_never_returns_old_pages_or_repeats(ui, monkeypatch, indicator, reason):
+@pytest.mark.parametrize("indicator,reason", [(True, "cloud_refresh_timeout")])
+def test_stuck_indicator_still_fails_and_blocks_retry(ui, monkeypatch, indicator, reason):
     top, adb = ui
     monkeypatch.setattr(capture.time, "monotonic", Mock(side_effect=[0, 0, 46]))
     monkeypatch.setattr(capture, "_capture", lambda _: screen("Updating data...") if indicator else top)
     with pytest.raises(capture.CaptureError, match=reason):
         capture._refresh_home_if_due(top, Path("vision"))
     assert json.loads(capture.UI_REFRESH_STATE.read_text())["status"] == "failed"
+    # 失败未满 UI_RETRY_MIN_GAP，仍然拒绝这一轮，不把 15 分钟冷却当重试间隔。
     with pytest.raises(capture.CaptureError, match="cloud_refresh_previous_incomplete"):
         capture._refresh_home_if_due(top, Path("vision"))
     assert adb.call_count == 1
+
+
+def test_unseen_indicator_is_accepted_as_noop_instead_of_failing(ui, monkeypatch):
+    """2026-11-19：看不到更新提示不再整轮判死，记 noop 继续读页面。"""
+    top, adb = ui
+    monkeypatch.setattr(capture.time, "monotonic", Mock(side_effect=[0, 0, 46]))
+    monkeypatch.setattr(capture, "_capture", lambda _: top)
+    returned = capture._refresh_home_if_due(top, Path("vision"))
+    receipt = json.loads(capture.UI_REFRESH_STATE.read_text())
+    assert receipt["status"] == "complete" and receipt["evidence"] == "noop"
+    assert receipt["noop_streak"] == 1
+    assert returned["_ui_refresh"] == {"evidence": "noop", "noop_streak": 1}
+    assert adb.call_count == 1
+
+
+def test_noop_streak_accumulates_across_attempts(ui, monkeypatch):
+    top, _ = ui
+    capture.UI_REFRESH_STATE.write_text(json.dumps({"attempted_at": 9_000, "status": "complete",
+                                                    "noop_streak": 2}))
+    monkeypatch.setattr(capture.time, "monotonic", Mock(side_effect=[0, 0, 46]))
+    monkeypatch.setattr(capture, "_capture", lambda _: top)
+    capture._refresh_home_if_due(top, Path("vision"))
+    receipt = json.loads(capture.UI_REFRESH_STATE.read_text())
+    assert receipt["noop_streak"] == 3
+
+
+def test_failed_refresh_retries_after_minimum_gap(ui, monkeypatch):
+    top, adb = ui
+    capture.UI_REFRESH_STATE.write_text(json.dumps({"attempted_at": 10_000 - capture.UI_RETRY_MIN_GAP,
+                                                    "status": "failed"}))
+    monkeypatch.setattr(capture, "_capture", Mock(side_effect=[screen("Updating data..."), top]))
+    capture._refresh_home_if_due(top, Path("vision"))
+    assert adb.call_count == 1
+    assert json.loads(capture.UI_REFRESH_STATE.read_text())["status"] == "complete"
+
+
+def test_failed_refresh_blocked_inside_minimum_gap(ui):
+    top, adb = ui
+    capture.UI_REFRESH_STATE.write_text(json.dumps({"attempted_at": 10_000 - 5, "status": "failed"}))
+    with pytest.raises(capture.CaptureError, match="cloud_refresh_previous_incomplete"):
+        capture._refresh_home_if_due(top, Path("vision"))
+    adb.assert_not_called()
+
+
+def test_visible_value_change_counts_as_refresh(ui, monkeypatch):
+    top, _ = ui
+    refreshed = screen("Health", "Steps", "1792", "Calories", "Workout", "Activity")
+    monkeypatch.setattr(capture.time, "monotonic", Mock(side_effect=[0, 0, 0, 46]))
+    monkeypatch.setattr(capture, "_capture", Mock(side_effect=[top, refreshed]))
+    returned = capture._refresh_home_if_due(top, Path("vision"))
+    assert returned["_ui_refresh"] == {"evidence": "value_changed", "noop_streak": 0}
 
 
 def test_visible_failure_stops_collection(ui, monkeypatch):

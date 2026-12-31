@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 from functools import wraps
+from urllib.parse import urlsplit
 
 
 HEALTH_FLAGS = (
@@ -10,6 +11,28 @@ HEALTH_FLAGS = (
     "_oppo_health_sensitive_request",
     "_ob_memory_health_sensitive",
 )
+
+
+def loopback_http_host(api_base):
+    """Recognize a local HTTP model gateway used by ordinary chat."""
+    if not isinstance(api_base, str) or any(
+        character.isspace() or character == "\\" for character in api_base
+    ):
+        return None
+    try:
+        endpoint = urlsplit(api_base)
+        port = endpoint.port
+    except ValueError:
+        return None
+    if (
+        endpoint.scheme == "http"
+        and endpoint.hostname in {"127.0.0.1", "localhost"}
+        and endpoint.username is None
+        and endpoint.password is None
+        and port != 0
+    ):
+        return endpoint.hostname
+    return None
 
 
 def ordinary_request(req, event=None):
@@ -67,17 +90,16 @@ class OrdinaryHealthAPI:
         from astrbot.core.provider.entities import sanitize_provider_api_host
 
         provider = await context.get_using_provider_async(umo=private_session_umo)
-        host = (
-            sanitize_provider_api_host(provider.provider_config.get("api_base"))
-            if provider
-            else None
-        )
+        api_base = provider.provider_config.get("api_base") if provider else None
+        local_host = loopback_http_host(api_base)
+        host = sanitize_provider_api_host(api_base) or local_host
         return dict(
             supported_runner=True,
             resolved_provider_host=host,
             host_approved=bool(host),
             health_context_to_model_enabled=bool(host),
             last_route_error_code=None if host else "private_session_unavailable",
+            loopback_http=local_host is not None,
         )
 
 

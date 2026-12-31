@@ -80,6 +80,32 @@ def sleep_record(snapshot, now):
     }
 
 
+def device_wake_clears_goodnight(state, snapshot, now):
+    """Return True when a fresh same-day device wake follows the bedtime.
+
+    A bedtime recorded after midnight shares its calendar date with the wake,
+    so waiting for the date to roll over would keep the quiet all day.
+    """
+    if not isinstance(state, dict) or not isinstance(now, dt.datetime):
+        return False
+    if now.tzinfo is None or now.utcoffset() is None:
+        return False
+    bedtime_at = _timestamp(state.get('wellness_bedtime_at'))
+    if bedtime_at is None:
+        return False
+    record = sleep_record(snapshot, now)
+    if record is None:
+        return False
+    wake_at = record.get('wake_at')
+    if not isinstance(wake_at, dt.datetime):
+        return False
+    local_now = now.astimezone(SHANGHAI)
+    return (
+        bedtime_at < wake_at <= now
+        and wake_at.astimezone(SHANGHAI).date() == local_now.date()
+    )
+
+
 def preflight_sleep_record(previous_snapshot, fresh_snapshot, now):
     """Accept only a fresh fetch of the exact same validated sleep record."""
     previous = sleep_record(previous_snapshot, now)
@@ -247,13 +273,25 @@ def legacy_dispatch_skip_reason(kind, target_at, now, activated_at):
     return None
 
 
-def explicit_goodnight_message(text, *, own_private_plain_message):
-    """Recognize a direct bedtime sign-off without retaining the message text."""
+def _plain_sleep_signal(text, own_private_plain_message):
     if (not own_private_plain_message or not isinstance(text, str)
             or "\n" in text or "\r" in text
             or any(mark in text for mark in ('"', "'", "“", "”", "‘", "’", "「", "」", "『", "』", "<", ">", "《", "》"))):
-        return False
-    normalized = re.sub(r"[，。！？!?.,；;：:…]+$", "", text.strip()).casefold()
+        return ""
+    return re.sub(r"[，。！？!?.,；;：:…]+$", "", text.strip()).casefold()
+
+
+def explicit_goodnight_message(text, *, own_private_plain_message):
+    """Recognize a direct bedtime sign-off without retaining the message text."""
+    normalized = _plain_sleep_signal(text, own_private_plain_message)
     if normalized in {"晚安", "晚安啦", "晚安哦", "good night", "goodnight"}:
         return True
     return bool(re.search(r"(?:我|先)(?:准备|要|去|先)?(?:睡了|睡觉了|休息了)$", normalized))
+
+
+def explicit_wake_message(text, *, own_private_plain_message):
+    normalized = _plain_sleep_signal(text, own_private_plain_message)
+    return bool(re.fullmatch(
+        r"(?:我)?(?:刚刚?|已经|终于)?(?:睡醒了|醒了|醒啦|起床了|起来了)(?:啦|哦|喔)?",
+        normalized,
+    ))
